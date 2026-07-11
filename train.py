@@ -48,7 +48,7 @@ def collect_real_interactions(
 
         next_obs, reward, terminated, truncated, _ = env.step(int(action))
 
-        done = int(terminated or truncated)      
+        done = int(terminated)      
         writer.append(
             obs.cpu().numpy(),
             action,
