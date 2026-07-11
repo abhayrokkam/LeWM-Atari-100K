@@ -322,15 +322,34 @@ class ReplaySequenceDataset(Dataset):
         if len(self.valid_starts) == 0:
             return np.array([], dtype=np.int64)
 
-        num_second_half = int(np.ceil(num_chosen * 0.7))
-        num_anywhere = num_chosen - num_second_half
+        # Desired proportions
+        num_last_1000 = int(round(num_chosen * 0.35))
+        num_second_half = int(round(num_chosen * 0.35))
+        num_anywhere = num_chosen - num_last_1000 - num_second_half
 
-        second_half_starts = self.valid_starts[self.valid_starts >= self.num_steps // 2]
+        # All valid starts that begin within the last 1000 frames
+        last_1000_threshold = max(0, self.num_steps - 1000)
+        last_1000_starts = self.valid_starts[
+            self.valid_starts >= last_1000_threshold
+        ]
+
+        # All valid starts from the second half of the replay
+        second_half_starts = self.valid_starts[
+            self.valid_starts >= self.num_steps // 2
+        ]
+
+        if len(last_1000_starts) == 0:
+            last_1000_starts = self.valid_starts
+
+        if len(second_half_starts) == 0:
+            second_half_starts = self.valid_starts
 
         chosen_starts = np.concatenate([
+            np.random.choice(last_1000_starts, size=num_last_1000, replace=True),
             np.random.choice(second_half_starts, size=num_second_half, replace=True),
             np.random.choice(self.valid_starts, size=num_anywhere, replace=True),
         ])
+
         np.random.shuffle(chosen_starts)
 
         return chosen_starts.astype(np.int64)

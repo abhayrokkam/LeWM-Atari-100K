@@ -9,7 +9,8 @@ def detach_clone(v):
     return v.detach().clone() if torch.is_tensor(v) else v
 
 class LeWM(nn.Module):
-
+    """
+    """
     def __init__(
         self,
         encoder,
@@ -60,19 +61,19 @@ class LeWM(nn.Module):
         preds = self.pred_proj(rearrange(preds, "b t d -> (b t) d"))                    # (b, t, z) -> (bt, z) -> (bt, z)
         return rearrange(preds, "(b t) d -> b t d", b=emb.size(0))                      # (bt, z) -> (b, t, z)
 
-    def predict_reward(self, emb, act_emb):
+    def predict_reward(self, emb):
         """
         Input: Latent, Encoded action
         Output: Predicted scalar reward
         """
-        return self.reward_head(emb, act_emb)                                           # (b, t, z), (b, t, z) -> (b, t, 1)
+        return self.reward_head(emb)                                                    # (b, t, z), (b, t, z) -> (b, t, 1)
 
-    def predict_done(self, emb, act_emb):
+    def predict_done(self, emb):
         """
         Input: Latent, Encoded action
         Output: Predicted scalar done flag
         """
-        return self.done_head(emb, act_emb)                                             # (b, t, z), (b, t, z) -> (b, t, 1)
+        return self.done_head(emb)                                                      # (b, t, z), (b, t, z) -> (b, t, 1)
 
     ##################
     ## Interactions ##
@@ -85,8 +86,8 @@ class LeWM(nn.Module):
         """
         nxt_emb = self.predict(emb, act_emb)[:, -1, :].unsqueeze(1)                     # (b, t, z), (b, t, z) -> (b, z) -> (b, 1, z)
         
-        nxt_rew = self.predict_reward(emb, act_emb)[:, -1, :]                           # (b, t, z), (b, t, z) -> (b, 1)
-        nxt_don = self.predict_done(emb, act_emb)[:, -1, :]                             # (b, t, z), (b, t, z) -> (b, 1)
+        nxt_rew = self.predict_reward(nxt_emb)[:, -1, :]                                # (b, t, z), (b, t, z) -> (b, 1)
+        nxt_don = self.predict_done(nxt_emb)[:, -1, :]                                  # (b, t, z), (b, t, z) -> (b, 1)
         
         return nxt_emb, nxt_rew, nxt_don
     
@@ -111,8 +112,6 @@ class LeWM(nn.Module):
             pred_emb.append(nxt_emb)
             pred_rew.append(nxt_rew)
             pred_don.append(nxt_don)
-
-        #### print shapes for verification, need to verify the one-off loss for pred_emb, emb
 
         return torch.cat(pred_emb, dim=1), torch.cat(pred_rew, dim=1), torch.cat(pred_don, dim=1)
 

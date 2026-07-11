@@ -226,10 +226,8 @@ class TransitionHead(nn.Module):
             nn.Linear(hidden_dim, output_dim),
         )
 
-    def forward(self, emb, act_emb):
-        x = torch.cat([emb, act_emb], dim=-1)
-        return self.net(x)
-
+    def forward(self, emb):
+        return self.net(emb)
 
 class MLP(nn.Module):
     """Simple MLP with optional normalization and activation"""

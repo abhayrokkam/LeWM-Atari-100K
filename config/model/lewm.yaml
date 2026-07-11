@@ -34,15 +34,15 @@ action_encoder:
 
 reward_head:
   _target_: lewm.modules.TransitionHead
-  input_dim: ${eval:${embed_dim} * 2}
+  input_dim: ${embed_dim}
   output_dim: 1
-  hidden_dim: 512
+  hidden_dim: 256
 
 done_head:
   _target_: lewm.modules.TransitionHead
-  input_dim: ${eval:${embed_dim} * 2}
+  input_dim: ${embed_dim}
   output_dim: 1
-  hidden_dim: 512
+  hidden_dim: 256
 
 projector:
   _target_: lewm.modules.MLP
