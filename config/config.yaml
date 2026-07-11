@@ -14,7 +14,7 @@ device: cuda
 # -----------------------------------------------------------------------------
 
 img_size: 64
-embed_dim: 1024
+embed_dim: 512
 history_size: 5
 
 # -----------------------------------------------------------------------------
@@ -22,7 +22,7 @@ history_size: 5
 # -----------------------------------------------------------------------------
 loss_weights:
   pred_loss: 1
-  sigreg_loss: 0.3
+  sigreg_loss: 0.2
   rew_loss: 0.03
   don_loss: 0.01
 
@@ -61,7 +61,7 @@ collection_schedule:
   random_collection_epochs: 10
 
 wm_schedule:
-  steps_per_epoch: 256
+  steps_per_epoch: 128
   start_epoch: 15
   regular_epochs: 1
   periodic_start_epoch: 60
@@ -90,7 +90,7 @@ agent_trainer:
 eval:
   episodes: 100
   deterministic: true
-  per_episode_limit: 108_000
+  per_episode_limit: 27_000
   output_path: ./eval/${game}.json
 
 # -----------------------------------------------------------------------------
@@ -107,7 +107,7 @@ checkpointing:
 # -----------------------------------------------------------------------------
 loader:
   batch_size: 64
-  num_workers: 8
+  num_workers: 4
   pin_memory: true
   persistent_workers: true
   prefetch_factor: 2
@@ -128,5 +128,5 @@ dataset:
   path: ${replay.path}
   batch_size: ${loader.batch_size}
   num_batches: ${wm_schedule.steps_per_epoch}
-  seq_len: 32
+  seq_len: 24
   allow_cross_episode: false

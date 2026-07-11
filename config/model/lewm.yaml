@@ -12,6 +12,7 @@ encoder:
   hidden_size: ${embed_dim}
   num_attention_heads: 8                              # hidden_size % num_attention_heads = integer (for small, attention_heads = 6)
   intermediate_size: ${eval:${embed_dim} * 4}         # 4 x hidden_size
+  num_hidden_layers: 6
 
 predictor:
   _target_: lewm.modules.ARPredictor
