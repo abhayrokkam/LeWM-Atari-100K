@@ -10,15 +10,12 @@ class ImaginationEnv:
         world_model,
         history_size,
         dataset,
-        done_threshold=0.5,
     ):
         self.world_model = world_model
         self.dataset = dataset
         self.history_size = history_size
 
         self.max_horizon = max_horizon
-        self.done_threshold = done_threshold
-
         self.device = next(world_model.parameters()).device
 
         self.elapsed = None
@@ -55,11 +52,11 @@ class ImaginationEnv:
         act_emb = self.world_model.encode_action(action).unsqueeze(1)
         self.emb_act_history = torch.cat([self.emb_act_history, act_emb], dim=1)
 
-        next_emb, reward, done_logit = self.world_model.transition(self.emb_history, self.emb_act_history)
+        next_emb, reward_logits, done_logits = self.world_model.transition(self.emb_history, self.emb_act_history)
         next_emb = next_emb.squeeze(1)
-        reward = reward.squeeze(-1)
-
-        terminated = torch.sigmoid(done_logit.squeeze(-1)) >= self.done_threshold
+        
+        reward = torch.distributions.Categorical(logits=reward_logits.squeeze(1)).sample().float() - 1
+        terminated = torch.distributions.Categorical(logits=done_logits.squeeze(1)).sample().bool()
         
         self.elapsed += 1
         truncated = self.elapsed >= self.max_horizon

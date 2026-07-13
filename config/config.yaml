@@ -21,10 +21,10 @@ history_size: 5
 # Loss weighting
 # -----------------------------------------------------------------------------
 loss_weights:
-  pred_loss: 1
-  sigreg_loss: 0.2
-  rew_loss: 0.03
-  don_loss: 0.01
+  pred_loss: 1.0
+  sigreg_loss: 0.3
+  rew_loss: 1.0
+  don_loss: 0.1
 
 # -----------------------------------------------------------------------------
 # Imagination
@@ -32,7 +32,6 @@ loss_weights:
 imagination:
   max_horizon: 50
   history_size: ${history_size}
-  done_threshold: 0.5
 
 # -----------------------------------------------------------------------------
 # Training schedule
@@ -63,10 +62,6 @@ collection_schedule:
 wm_schedule:
   steps_per_epoch: 128
   start_epoch: 15
-  regular_epochs: 1
-  periodic_start_epoch: 60
-  period: 5
-  periodic_epochs: 5
   stop_epoch: 530
 
 agent_trainer:

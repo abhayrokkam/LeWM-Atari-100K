@@ -371,24 +371,17 @@ def run(cfg):
             print("collection complete. size: ", replay_writer.size)
         
         # Training World Model
-        wm_train_epochs = None
-        if cfg.wm_schedule.start_epoch <= (epoch_num) < cfg.wm_schedule.periodic_start_epoch:
-            wm_train_epochs = cfg.wm_schedule.regular_epochs
-        elif cfg.wm_schedule.periodic_start_epoch <= (epoch_num) <= cfg.wm_schedule.stop_epoch and (epoch_num) % cfg.wm_schedule.period == 0:
-            wm_train_epochs = cfg.wm_schedule.periodic_epochs
-        
-        if wm_train_epochs is not None:
-            for _ in range(wm_train_epochs):
-                wm_losses = train_world_model(
-                    world_model=world_model,
-                    dataset=dataset,
-                    loader_cfg=cfg.loader,
-                    trainer_cfg=cfg.trainer,
-                    loss_weights=cfg.loss_weights,
-                    history_size=cfg.history_size,
-                    optimizer=wm_optimizer,
-                    device=cfg.device,
-                )
+        if cfg.wm_schedule.start_epoch <= (epoch_num) < cfg.wm_schedule.stop_epoch:
+            wm_losses = train_world_model(
+                world_model=world_model,
+                dataset=dataset,
+                loader_cfg=cfg.loader,
+                trainer_cfg=cfg.trainer,
+                loss_weights=cfg.loss_weights,
+                history_size=cfg.history_size,
+                optimizer=wm_optimizer,
+                device=cfg.device,
+            )
 
             log_wandb(
                 wandb_run,

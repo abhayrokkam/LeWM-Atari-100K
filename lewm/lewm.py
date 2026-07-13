@@ -64,16 +64,16 @@ class LeWM(nn.Module):
     def predict_reward(self, emb):
         """
         Input: Latent, Encoded action
-        Output: Predicted scalar reward
+        Output: Predicted reward class logits
         """
-        return self.reward_head(emb)                                                    # (b, t, z), (b, t, z) -> (b, t, 1)
+        return self.reward_head(emb)                                                    # (b, t, z) -> (b, t, 3)
 
     def predict_done(self, emb):
         """
         Input: Latent, Encoded action
-        Output: Predicted scalar done flag
+        Output: Predicted termination class logits
         """
-        return self.done_head(emb)                                                      # (b, t, z), (b, t, z) -> (b, t, 1)
+        return self.done_head(emb)                                                      # (b, t, z) -> (b, t, 2)
 
     ##################
     ## Interactions ##
@@ -86,8 +86,8 @@ class LeWM(nn.Module):
         """
         nxt_emb = self.predict(emb, act_emb)[:, -1, :].unsqueeze(1)                     # (b, t, z), (b, t, z) -> (b, z) -> (b, 1, z)
         
-        nxt_rew = self.predict_reward(nxt_emb)[:, -1, :]                                # (b, t, z), (b, t, z) -> (b, 1)
-        nxt_don = self.predict_done(nxt_emb)[:, -1, :]                                  # (b, t, z), (b, t, z) -> (b, 1)
+        nxt_rew = self.predict_reward(nxt_emb)                                          # (b, 1, 3)
+        nxt_don = self.predict_done(nxt_emb)                                            # (b, 1, 2)
         
         return nxt_emb, nxt_rew, nxt_don
     
@@ -138,8 +138,11 @@ class LeWM(nn.Module):
         pred_loss = (detach_clone(emb[:, 1:, :]) - pred_emb[:, :-1, :]).pow(2).mean()
         sigreg_loss = self.sigreg(emb.transpose(0, 1))
 
-        rew_loss = F.smooth_l1_loss(pred_rew, detach_clone(rewards))
-        don_loss = F.binary_cross_entropy_with_logits(pred_done, detach_clone(dones.float()))
+        reward_targets = detach_clone(rewards).sign().long() + 1
+        done_targets = detach_clone(dones).long()
+
+        rew_loss = F.cross_entropy(pred_rew.transpose(1, 2), reward_targets)
+        don_loss = F.cross_entropy(pred_done.transpose(1, 2), done_targets)
 
         total_loss = (
             (loss_weights['pred_loss'] * pred_loss) 
