@@ -16,7 +16,7 @@ def collect_real_interactions(
         is_random,
         obs,
         agent,
-        memory,
+        obs_history,
         world_model,
         env,
         writer,
@@ -28,17 +28,21 @@ def collect_real_interactions(
     agent.eval()
     world_model.eval()
     
-    needs_reset = False
-    agent.set_memory(memory)
+    agent.reset(1)
+
+    if obs_history:
+        context = torch.from_numpy(np.stack(obs_history)).unsqueeze(0).to(device)
+        context_emb = world_model.encode(context)
+        agent.burn_in(context_emb)
 
     for _ in range(num_interactions):        
-        obs = torch.from_numpy(obs).unsqueeze(0).unsqueeze(0).to(device)
+        obs_tensor = torch.from_numpy(obs).unsqueeze(0).unsqueeze(0).to(device)
 
         with torch.no_grad():
-            emb = world_model.encode(obs)
+            emb = world_model.encode(obs_tensor)
             emb = emb.squeeze(1)
             if not is_random:
-                action, memory = agent.act(
+                action = agent.act(
                     emb,
                     deterministic=False,
                 )
@@ -50,23 +54,25 @@ def collect_real_interactions(
 
         done = int(terminated)      
         writer.append(
-            obs.cpu().numpy(),
+            obs_tensor.cpu().numpy(),
             action,
             reward,
             done,
         )
 
+        obs_history.append(obs)
+        obs_history = obs_history[-agent.burn_in_len:]
         obs = next_obs
         
-        needs_reset = terminated or truncated
-        if needs_reset:
+        if terminated or truncated:
             obs, _ = env.reset()
-            memory = agent.reset(1)
+            obs_history = []
+            agent.reset(1)
 
     writer.flush()
     agent.clear()
     
-    return obs, memory
+    return obs, obs_history
 
 def train_world_model(
         world_model,
@@ -228,7 +234,7 @@ def eval_agent(
                 with torch.no_grad():
                     emb = world_model.encode(obs)
                     emb = emb.squeeze(1)
-                    action, _ = agent.act(
+                    action = agent.act(
                         emb,
                         deterministic=False,
                     )
@@ -255,7 +261,7 @@ def eval_agent(
     
     return result
 
-@hydra.main(version_base=None, config_path='./config', config_name='config')
+@hydra.main(version_base=None, config_path='./config', config_name='dummy')
 def run(cfg):
     # Seeding
     random.seed(cfg.seed)
@@ -317,7 +323,7 @@ def run(cfg):
     obs, _ = atari_env.reset(seed=cfg.seed)
 
     # Agent Setup
-    memory = agent.reset(1)
+    obs_history = []
 
     # Optimizer
     wm_optimizer = build_optimizer(
@@ -354,12 +360,12 @@ def run(cfg):
 
         if total_collected_interactions < cfg.collection_schedule.collection_limit:
             total_collected_interactions += collection_per_epoch  
-            obs, memory = collect_real_interactions(
+            obs, obs_history = collect_real_interactions(
                 num_interactions=collection_per_epoch,
                 is_random=is_random,
                 obs=obs,
                 agent=agent,
-                memory=memory,
+                obs_history=obs_history,
                 world_model=world_model,
                 env=atari_env,
                 writer=replay_writer,

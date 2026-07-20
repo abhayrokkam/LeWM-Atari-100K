@@ -172,13 +172,13 @@ class Agent(nn.Module):
         if obs.ndim == 1:
             obs = obs.unsqueeze(0)
         
-        act_logit, _, hx_cx = self.model.predict_act_value(obs)
+        act_logit, _, _ = self.model.predict_act_value(obs)
         if deterministic:
             action = torch.argmax(act_logit, dim=-1)
         else:
             action = Categorical(logits=act_logit).sample()
         
-        return int(action.item()), hx_cx
+        return int(action.item())
 
     def imagine(self, imagination_env):
         """

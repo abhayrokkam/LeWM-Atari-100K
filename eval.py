@@ -70,7 +70,7 @@ def run(cfg):
             with torch.no_grad():
                 emb = world_model.encode(obs)
                 emb = emb.squeeze(1)
-                action, _ = agent.act(
+                action = agent.act(
                     emb,
                     deterministic=cfg.eval.deterministic,
                 )
