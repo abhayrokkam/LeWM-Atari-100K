@@ -1,12 +1,27 @@
-_target_: atari.env.AtariEnv
+train:
+  _target_: atari.env.AtariEnv
 
-game: ${game}
+  game: ${game}
 
-img_size: [64, 64]
-processed_img_size: ${img_size}
-grayscale_obs: false
-action_repeat: 4
-noop_max: 30
-terminal_on_life_loss: false
-repeat_action_probability: 0.0
-full_action_space: false
+  img_size: [96, 96]
+  processed_img_size: ${img_size}
+  grayscale_obs: false
+  action_repeat: 4
+  noop_max: 30
+  terminal_on_life_loss: true
+  repeat_action_probability: 0.0
+  full_action_space: false
+
+eval:
+  _target_: atari.env.AtariEnv
+
+  game: ${game}
+
+  img_size: [96, 96]
+  processed_img_size: ${img_size}
+  grayscale_obs: false
+  action_repeat: 4
+  noop_max: 30
+  terminal_on_life_loss: false
+  repeat_action_probability: 0.0
+  full_action_space: false

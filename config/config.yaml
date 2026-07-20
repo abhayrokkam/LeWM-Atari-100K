@@ -13,7 +13,7 @@ device: cuda
 # Shared model/data dimensions
 # -----------------------------------------------------------------------------
 
-img_size: 64
+img_size: 96
 embed_dim: 512
 history_size: 5
 
@@ -22,7 +22,7 @@ history_size: 5
 # -----------------------------------------------------------------------------
 loss_weights:
   pred_loss: 1.0
-  sigreg_loss: 0.3
+  sigreg_loss: 0.09
   rew_loss: 1.0
   don_loss: 0.1
 
@@ -46,7 +46,7 @@ trainer:
 
   optimizer:
     type: AdamW
-    lr: 1e-4
+    lr: 5e-5
     weight_decay: 0.0
 
 sanity_eval:

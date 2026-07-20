@@ -257,6 +257,7 @@ class ReplaySequenceDataset(Dataset):
         self.num_episodes = 0
         self.metadata = {}
         self.valid_starts = np.array([], dtype=np.int64)
+        self.valid_start_weights = np.array([], dtype=np.float64)
         self.chosen_starts = np.array([], dtype=np.int64)
 
         self.refresh()
@@ -280,7 +281,7 @@ class ReplaySequenceDataset(Dataset):
             metadata_json = f.attrs.get("metadata_json", "{}")
             self.metadata = json.loads(metadata_json)
 
-            self.valid_starts = self._build_valid_starts(f)
+            self.valid_starts, self.valid_start_weights = self._build_valid_starts(f)
             self.chosen_starts = self._build_chosen_starts()
 
         return len(self.chosen_starts)
@@ -288,6 +289,7 @@ class ReplaySequenceDataset(Dataset):
     def _build_valid_starts(self, f):
         if self.num_steps < self.seq_len:
             valid_starts = np.array([], dtype=np.int64)
+            valid_start_weights = np.array([], dtype=np.float64)
 
         elif self.allow_cross_episode:
             valid_starts = np.arange(
@@ -295,26 +297,34 @@ class ReplaySequenceDataset(Dataset):
                 self.num_steps - self.seq_len + 1,
                 dtype=np.int64,
             )
+            valid_start_weights = np.ones(len(valid_starts), dtype=np.float64)
 
         else:
             valid_starts = []
+            valid_start_weights = []
 
             ep_len = f["ep_len"][:]
             ep_offset = f["ep_offset"][:]
 
-            for offset, length in zip(ep_offset, ep_len):
-                offset = int(offset)
-                length = int(length)
+            episode_groups = np.array_split(np.arange(len(ep_len)), 4)
+            group_weights = (0.1, 0.1, 0.1, 0.7)
 
-                if length < self.seq_len:
-                    continue
+            for episode_group, group_weight in zip(episode_groups, group_weights):
+                episode_group = [idx for idx in episode_group if ep_len[idx] >= self.seq_len]
 
-                for start in range(offset, offset + length - self.seq_len + 1):
-                    valid_starts.append(start)
+                for episode_idx in episode_group:
+                    offset = int(ep_offset[episode_idx])
+                    length = int(ep_len[episode_idx])
+
+                    episode_starts = range(offset, offset + length - self.seq_len + 1)
+                    weight = group_weight / len(episode_group) / len(episode_starts)
+                    valid_starts.extend(episode_starts)
+                    valid_start_weights.extend([weight] * len(episode_starts))
 
             valid_starts = np.asarray(valid_starts, dtype=np.int64)
+            valid_start_weights = np.asarray(valid_start_weights, dtype=np.float64)
         
-        return valid_starts
+        return valid_starts, valid_start_weights
 
     def _build_chosen_starts(self):
         num_chosen = self.batch_size * self.num_batches
@@ -322,37 +332,12 @@ class ReplaySequenceDataset(Dataset):
         if len(self.valid_starts) == 0:
             return np.array([], dtype=np.int64)
 
-        # Desired proportions
-        num_last_1000 = int(round(num_chosen * 0.35))
-        num_second_half = int(round(num_chosen * 0.35))
-        num_anywhere = num_chosen - num_last_1000 - num_second_half
-
-        # All valid starts that begin within the last 1000 frames
-        last_1000_threshold = max(0, self.num_steps - 1000)
-        last_1000_starts = self.valid_starts[
-            self.valid_starts >= last_1000_threshold
-        ]
-
-        # All valid starts from the second half of the replay
-        second_half_starts = self.valid_starts[
-            self.valid_starts >= self.num_steps // 2
-        ]
-
-        if len(last_1000_starts) == 0:
-            last_1000_starts = self.valid_starts
-
-        if len(second_half_starts) == 0:
-            second_half_starts = self.valid_starts
-
-        chosen_starts = np.concatenate([
-            np.random.choice(last_1000_starts, size=num_last_1000, replace=True),
-            np.random.choice(second_half_starts, size=num_second_half, replace=True),
-            np.random.choice(self.valid_starts, size=num_anywhere, replace=True),
-        ])
-
-        np.random.shuffle(chosen_starts)
-
-        return chosen_starts.astype(np.int64)
+        return np.random.choice(
+            self.valid_starts,
+            size=num_chosen,
+            replace=True,
+            p=self.valid_start_weights / self.valid_start_weights.sum(),
+        ).astype(np.int64)
 
     def _ensure_open(self):
         if self._file is None:

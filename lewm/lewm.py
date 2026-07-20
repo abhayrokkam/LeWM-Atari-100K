@@ -86,8 +86,8 @@ class LeWM(nn.Module):
         """
         nxt_emb = self.predict(emb, act_emb)[:, -1, :].unsqueeze(1)                     # (b, t, z), (b, t, z) -> (b, z) -> (b, 1, z)
         
-        nxt_rew = self.predict_reward(nxt_emb)                                          # (b, 1, 3)
-        nxt_don = self.predict_done(nxt_emb)                                            # (b, 1, 2)
+        nxt_rew = self.predict_reward(nxt_emb.detach())                                 # (b, 1, 3)
+        nxt_don = self.predict_done(nxt_emb.detach())                                   # (b, 1, 2)
         
         return nxt_emb, nxt_rew, nxt_don
     

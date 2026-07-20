@@ -199,6 +199,7 @@ def eval_agent(
         world_model,
         env_cfg,
         device,
+        seed,
 ):
     """
     """
@@ -210,37 +211,40 @@ def eval_agent(
 
     eval_env = hydra.utils.instantiate(env_cfg)
 
-    for _ in range(episodes):
-        _ = agent.reset(1)
-        obs, _ = eval_env.reset()
+    with torch.random.fork_rng():
+        torch.manual_seed(seed)
 
-        done = False
-        total_return  = 0.0
-        length = 0
+        for episode_idx in range(episodes):
+            _ = agent.reset(1)
+            obs, _ = eval_env.reset(seed=seed + episode_idx)
 
-        while not done:
-            obs = torch.from_numpy(obs).unsqueeze(0).unsqueeze(0).to(device)
+            done = False
+            total_return  = 0.0
+            length = 0
 
-            with torch.no_grad():
-                emb = world_model.encode(obs)
-                emb = emb.squeeze(1)
-                action, _ = agent.act(
-                    emb,
-                    deterministic=True,
-                )
-            
-            obs, reward, terminated, truncated, _ = eval_env.step(int(action))
-            
-            done = terminated or truncated
+            while not done:
+                obs = torch.from_numpy(obs).unsqueeze(0).unsqueeze(0).to(device)
 
-            total_return += reward
-            length += 1
+                with torch.no_grad():
+                    emb = world_model.encode(obs)
+                    emb = emb.squeeze(1)
+                    action, _ = agent.act(
+                        emb,
+                        deterministic=False,
+                    )
 
-            if length >= per_episode_limit:
-                done = True
-        
-        reward_history.append(total_return)
-        length_history.append(length)
+                obs, reward, terminated, truncated, _ = eval_env.step(int(action))
+
+                done = terminated or truncated
+
+                total_return += reward
+                length += 1
+
+                if length >= per_episode_limit:
+                    done = True
+
+            reward_history.append(total_return)
+            length_history.append(length)
 
     agent.clear()
     eval_env.close()
@@ -266,7 +270,7 @@ def run(cfg):
     torch.backends.cudnn.benchmark = False
 
     # Atari Env
-    atari_env = hydra.utils.instantiate(cfg.env)
+    atari_env = hydra.utils.instantiate(cfg.env.train)
     num_actions = atari_env.num_actions
 
     OmegaConf.update(
@@ -435,8 +439,9 @@ def run(cfg):
                 per_episode_limit=cfg.sanity_eval.per_episode_limit,
                 agent=agent,
                 world_model=world_model,
-                env_cfg=cfg.env,
+                env_cfg=cfg.env.eval,
                 device=cfg.device,
+                seed=cfg.seed,
             )
             log_wandb(
                 wandb_run,

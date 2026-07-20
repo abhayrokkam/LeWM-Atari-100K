@@ -2,17 +2,20 @@ _target_: lewm.lewm.LeWM
 
 encoder:
   _target_: stable_pretraining.backbone.utils.vit_hf
-  size: small
-  patch_size: 4
+  size: tiny
+  patch_size: 8
   image_size: ${img_size}
   pretrained: false
   use_mask_token: false
-  
-  # Additions
+
   hidden_size: ${embed_dim}
-  num_attention_heads: 8                              # hidden_size % num_attention_heads = integer (for small, attention_heads = 6)
-  intermediate_size: ${eval:${embed_dim} * 4}         # 4 x hidden_size
-  num_hidden_layers: 6
+  num_hidden_layers: 4
+  num_attention_heads: 8
+  intermediate_size: ${eval:${embed_dim} * 4} 
+
+  hidden_dropout_prob: 0.0
+  attention_probs_dropout_prob: 0.0
+  hidden_act: gelu
 
 predictor:
   _target_: lewm.modules.ARPredictor
@@ -36,13 +39,13 @@ reward_head:
   _target_: lewm.modules.TransitionHead
   input_dim: ${embed_dim}
   output_dim: 3
-  hidden_dim: 256
+  hidden_dim: ${embed_dim}
 
 done_head:
   _target_: lewm.modules.TransitionHead
   input_dim: ${embed_dim}
   output_dim: 2
-  hidden_dim: 256
+  hidden_dim: ${embed_dim}
 
 projector:
   _target_: lewm.modules.MLP

@@ -10,8 +10,10 @@ import stable_pretraining
 
 @hydra.main(version_base=None, config_path='./config', config_name='config')
 def run(cfg):
-    # Env
-    atari_env = hydra.utils.instantiate(cfg.env)
+    np.random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
+
+    atari_env = hydra.utils.instantiate(cfg.env.eval)
     num_actions = atari_env.num_actions
 
     OmegaConf.update(
