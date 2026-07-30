@@ -27,34 +27,31 @@ def collect_real_interactions(
     """
     agent.eval()
     world_model.eval()
-    
-    agent.reset(1)
 
-    if obs_history:
-        context = torch.from_numpy(np.stack(obs_history)).unsqueeze(0).to(device)
-        context_emb = world_model.encode(context)
-        agent.burn_in(context_emb)
+    if not is_random:
+        agent.reset(1)
+        if obs_history:
+            context = torch.from_numpy(np.stack(obs_history)).unsqueeze(0).to(device)
+            context_emb = world_model.encode(context)
+            agent.burn_in(context_emb)
 
-    for _ in range(num_interactions):        
-        obs_tensor = torch.from_numpy(obs).unsqueeze(0).unsqueeze(0).to(device)
-
-        with torch.no_grad():
+    for _ in range(num_interactions):
+        if is_random:
+            action = random.randint(0, env.num_actions - 1)
+        else:
+            obs_tensor = torch.from_numpy(obs).unsqueeze(0).unsqueeze(0).to(device)
             emb = world_model.encode(obs_tensor)
             emb = emb.squeeze(1)
-            if not is_random:
-                action = agent.act(
-                    emb,
-                    deterministic=False,
-                )
-            else:
-                num_actions = env.num_actions
-                action = random.randint(0, num_actions-1)
+            action = agent.act(
+                emb,
+                deterministic=False,
+            )
 
         next_obs, reward, terminated, truncated, _ = env.step(int(action))
 
-        done = int(terminated)      
+        done = int(terminated or truncated)
         writer.append(
-            obs_tensor.cpu().numpy(),
+            obs,
             action,
             reward,
             done,
@@ -67,37 +64,36 @@ def collect_real_interactions(
         if terminated or truncated:
             obs, _ = env.reset()
             obs_history = []
-            agent.reset(1)
+            if not is_random:
+                agent.reset(1)
 
     writer.flush()
-    agent.clear()
+    if not is_random:
+        agent.clear()
     
     return obs, obs_history
 
 def train_world_model(
         world_model,
         dataset,
+        dataloader,
         num_steps,
-        loader_cfg,
         trainer_cfg,
         loss_weights,
         history_size,
         optimizer,
         device,
+        refresh_dataset=True,
 ):
     """
     """
     dataset.num_batches = num_steps
-    dataset.refresh()
+    if refresh_dataset:
+        dataset.refresh()
+    else:
+        dataset.resample()
 
-    world_model.to(device)
     world_model.train()
-
-    dataloader = torch.utils.data.DataLoader(
-        dataset=dataset,
-        drop_last=True,
-        **loader_cfg
-    )
 
     global_loss_tracker = None
     num_total_batches = 0
@@ -194,7 +190,6 @@ def train_agent(
 
         num_steps += 1
 
-    agent.clear()
     return {
         name: value / num_steps
         for name, value in metric_tracker.items()
@@ -306,6 +301,11 @@ def run(cfg):
 
     # Dataset
     dataset = hydra.utils.instantiate(cfg.dataset)
+    dataloader = torch.utils.data.DataLoader(
+        dataset=dataset,
+        drop_last=True,
+        **cfg.loader,
+    )
 
     # Imagination Env
     imagination_env = ImaginationEnv(
@@ -368,8 +368,8 @@ def run(cfg):
     wm_losses = train_world_model(
         world_model=world_model,
         dataset=dataset,
+        dataloader=dataloader,
         num_steps=cfg.wm_schedule.warmup_steps,
-        loader_cfg=cfg.loader,
         trainer_cfg=cfg.trainer,
         loss_weights=cfg.loss_weights,
         history_size=cfg.history_size,
@@ -430,13 +430,16 @@ def run(cfg):
         wm_losses = train_world_model(
             world_model=world_model,
             dataset=dataset,
+            dataloader=dataloader,
             num_steps=cfg.wm_schedule.steps_per_epoch,
-            loader_cfg=cfg.loader,
             trainer_cfg=cfg.trainer,
             loss_weights=cfg.loss_weights,
             history_size=cfg.history_size,
             optimizer=wm_optimizer,
             device=cfg.device,
+            refresh_dataset=(
+                total_collected_interactions % cfg.wm_schedule.refresh_dataset_every == 0
+            ),
         )
 
         if should_log:

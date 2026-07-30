@@ -61,6 +61,8 @@ wm_schedule:
   warmup_steps: 5_000
   steps_per_epoch: 1
 
+  refresh_dataset_every: 100 # obs collection
+
 agent_trainer:
   steps_per_epoch: 1
 
@@ -98,10 +100,10 @@ checkpointing:
 # -----------------------------------------------------------------------------
 loader:
   batch_size: 64
-  num_workers: 4
+  num_workers: 0
   pin_memory: true
-  persistent_workers: true
-  prefetch_factor: 2
+  persistent_workers: false
+  prefetch_factor: null
 
 # -----------------------------------------------------------------------------
 # Replay storage

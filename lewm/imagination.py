@@ -24,18 +24,19 @@ class ImaginationEnv:
 
     @torch.no_grad()
     def _sample_context(self, batch_size):
-        obs, actions = [], []
-        
-        for idx in torch.randint(len(self.dataset), (batch_size,)):
-            sample = self.dataset[int(idx)]
-            T = sample['obs'].shape[0]
-            start = int(torch.randint(T - self.history_size + 1, (1,)))
-            
-            obs.append(sample['obs'][start:start + self.history_size])
-            actions.append(sample['action'][start:start + self.history_size])
-        
-        obs = torch.stack(obs).to(self.device).float()
-        actions = torch.stack(actions).to(self.device).long()
+        batch = self.dataset.sample_batch(batch_size)
+        obs = batch['obs']
+        actions = batch['action']
+
+        batch_idx = torch.arange(batch_size).unsqueeze(1)
+        start = torch.randint(
+            obs.shape[1] - self.history_size + 1,
+            (batch_size, 1),
+        )
+        time_idx = start + torch.arange(self.history_size).unsqueeze(0)
+
+        obs = obs[batch_idx, time_idx].to(self.device).float()
+        actions = actions[batch_idx, time_idx].to(self.device).long()
         
         emb = self.world_model.encode(obs)
         act_emb = self.world_model.encode_action(actions)

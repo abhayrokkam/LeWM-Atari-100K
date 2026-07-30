@@ -227,11 +227,12 @@ class ReplaySequenceDataset(Dataset):
         used to avoid sequences that cross episode boundaries.
 
     This dataset supports refresh() so it can be reused while the underlying
-    HDF5 replay file grows between training phases.
+    HDF5 replay file grows between training phases. Sequence starts are sampled
+    hierarchically by episode group, episode, and step instead of materializing
+    every valid start and its probability.
 
     Important:
         - Call refresh() only when no DataLoader workers are actively reading.
-        - After refresh(), recreate the DataLoader if num_workers > 0.
         - The replay writer should call flush() before refresh().
     """
 
@@ -256,21 +257,23 @@ class ReplaySequenceDataset(Dataset):
         self.num_steps = 0
         self.num_episodes = 0
         self.metadata = {}
-        self.valid_starts = np.array([], dtype=np.int64)
-        self.valid_start_weights = np.array([], dtype=np.float64)
+        self.episode_lengths = np.array([], dtype=np.int64)
+        self.episode_offsets = np.array([], dtype=np.int64)
+        self.episode_groups = ()
+        self.episode_group_weights = np.array([], dtype=np.float64)
         self.chosen_starts = np.array([], dtype=np.int64)
 
         self.refresh()
 
     def refresh(self):
-        """Refresh dataset metadata and rebuild valid sequence starts.
+        """Refresh dataset metadata and resample sequence starts.
 
         This should be called after the replay writer has appended new data and
         flushed the HDF5 file.
 
         This method closes any currently open read handle, reopens the file
-        briefly, reloads the replay length and episode metadata, rebuilds
-        self.valid_starts, and samples self.chosen_starts.
+        briefly, reloads the replay length and episode metadata, rebuilds the
+        episode groups, and samples self.chosen_starts.
         """
         self.close()
 
@@ -281,63 +284,74 @@ class ReplaySequenceDataset(Dataset):
             metadata_json = f.attrs.get("metadata_json", "{}")
             self.metadata = json.loads(metadata_json)
 
-            self.valid_starts, self.valid_start_weights = self._build_valid_starts(f)
-            self.chosen_starts = self._build_chosen_starts()
+            self.episode_lengths = np.asarray(f["ep_len"][:], dtype=np.int64)
+            self.episode_offsets = np.asarray(f["ep_offset"][:], dtype=np.int64)
+
+        self.episode_groups, self.episode_group_weights = self._build_episode_groups()
+        self.resample()
 
         return len(self.chosen_starts)
 
-    def _build_valid_starts(self, f):
-        if self.num_steps < self.seq_len:
-            valid_starts = np.array([], dtype=np.int64)
-            valid_start_weights = np.array([], dtype=np.float64)
+    def resample(self):
+        """Sample a new set of starts from the currently loaded metadata."""
+        self.chosen_starts = self._sample_starts(
+            self.batch_size * self.num_batches
+        )
+        return len(self.chosen_starts)
 
-        elif self.allow_cross_episode:
-            valid_starts = np.arange(
-                0,
-                self.num_steps - self.seq_len + 1,
-                dtype=np.int64,
-            )
-            valid_start_weights = np.ones(len(valid_starts), dtype=np.float64)
+    def _build_episode_groups(self):
+        if self.allow_cross_episode:
+            return (), np.array([], dtype=np.float64)
 
-        else:
-            valid_starts = []
-            valid_start_weights = []
+        episode_groups = np.array_split(np.arange(self.num_episodes), 4)
+        group_weights = (0.1, 0.1, 0.1, 0.7)
+        valid_groups = []
+        valid_group_weights = []
 
-            ep_len = f["ep_len"][:]
-            ep_offset = f["ep_offset"][:]
+        for episode_group, group_weight in zip(episode_groups, group_weights):
+            episode_group = episode_group[
+                self.episode_lengths[episode_group] >= self.seq_len
+            ]
+            if len(episode_group) > 0:
+                valid_groups.append(episode_group)
+                valid_group_weights.append(group_weight)
 
-            episode_groups = np.array_split(np.arange(len(ep_len)), 4)
-            group_weights = (0.1, 0.1, 0.1, 0.7)
+        valid_group_weights = np.asarray(valid_group_weights, dtype=np.float64)
+        if len(valid_group_weights) > 0:
+            valid_group_weights /= valid_group_weights.sum()
 
-            for episode_group, group_weight in zip(episode_groups, group_weights):
-                episode_group = [idx for idx in episode_group if ep_len[idx] >= self.seq_len]
+        return tuple(valid_groups), valid_group_weights
 
-                for episode_idx in episode_group:
-                    offset = int(ep_offset[episode_idx])
-                    length = int(ep_len[episode_idx])
+    def _sample_starts(self, count):
+        if self.allow_cross_episode:
+            num_valid_starts = self.num_steps - self.seq_len + 1
+            if num_valid_starts <= 0:
+                return np.array([], dtype=np.int64)
+            return np.random.randint(0, num_valid_starts, size=count, dtype=np.int64)
 
-                    episode_starts = range(offset, offset + length - self.seq_len + 1)
-                    weight = group_weight / len(episode_group) / len(episode_starts)
-                    valid_starts.extend(episode_starts)
-                    valid_start_weights.extend([weight] * len(episode_starts))
-
-            valid_starts = np.asarray(valid_starts, dtype=np.int64)
-            valid_start_weights = np.asarray(valid_start_weights, dtype=np.float64)
-        
-        return valid_starts, valid_start_weights
-
-    def _build_chosen_starts(self):
-        num_chosen = self.batch_size * self.num_batches
-
-        if len(self.valid_starts) == 0:
+        if len(self.episode_groups) == 0:
             return np.array([], dtype=np.int64)
 
-        return np.random.choice(
-            self.valid_starts,
-            size=num_chosen,
-            replace=True,
-            p=self.valid_start_weights / self.valid_start_weights.sum(),
-        ).astype(np.int64)
+        sampled_groups = np.random.choice(
+            len(self.episode_groups),
+            size=count,
+            p=self.episode_group_weights,
+        )
+        starts = np.empty(count, dtype=np.int64)
+
+        for group_idx, episode_group in enumerate(self.episode_groups):
+            sample_idx = np.flatnonzero(sampled_groups == group_idx)
+            if len(sample_idx) == 0:
+                continue
+
+            episode_idx = np.random.choice(episode_group, size=len(sample_idx))
+            num_episode_starts = self.episode_lengths[episode_idx] - self.seq_len + 1
+            relative_starts = (
+                np.random.random(len(sample_idx)) * num_episode_starts
+            ).astype(np.int64)
+            starts[sample_idx] = self.episode_offsets[episode_idx] + relative_starts
+
+        return starts
 
     def _ensure_open(self):
         if self._file is None:
@@ -347,8 +361,7 @@ class ReplaySequenceDataset(Dataset):
     def __len__(self):
         return len(self.chosen_starts)
 
-    def __getitem__(self, idx):
-        start = int(self.chosen_starts[idx])
+    def _get_start(self, start):
         end = start + self.seq_len
 
         f = self._ensure_open()
@@ -372,6 +385,17 @@ class ReplaySequenceDataset(Dataset):
             sample[key] = tensor
 
         return sample
+
+    def __getitem__(self, idx):
+        return self._get_start(int(self.chosen_starts[idx]))
+
+    def sample_batch(self, count):
+        starts = self._sample_starts(count)
+        samples = [self._get_start(int(start)) for start in starts]
+        return {
+            key: torch.stack([sample[key] for sample in samples])
+            for key in self.keys
+        }
 
     def close(self):
         if self._file is not None:
