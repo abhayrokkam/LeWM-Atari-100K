@@ -37,8 +37,6 @@ imagination:
 # Training schedule
 # -----------------------------------------------------------------------------
 trainer:
-  total_epochs: 600
-  
   devices: auto
   accelerator: gpu
   precision: bf16-mixed
@@ -50,23 +48,21 @@ trainer:
     weight_decay: 0.0
 
 sanity_eval:
-  every_x_epoch: 25
+  every_x_epoch: 2500
   episodes: 5
   per_episode_limit: 5000
 
 collection_schedule:
-  collection_limit: 100_200
-  collection_per_epoch: 200
-  random_collection_epochs: 10
+  collection_limit: 100_000
+  warmup_interactions: 10_000
+  collection_per_epoch: 2
 
 wm_schedule:
-  steps_per_epoch: 128
-  start_epoch: 15
-  stop_epoch: 530
+  warmup_steps: 5_000
+  steps_per_epoch: 1
 
 agent_trainer:
-  agent_start_epoch: 60
-  steps_per_epoch: 200
+  steps_per_epoch: 1
 
   gamma: 0.995
   lambda_: 0.95
@@ -92,8 +88,8 @@ eval:
 # Checkpointing
 # -----------------------------------------------------------------------------
 checkpointing:
-  wm_per_epoch: 50
-  agent_per_epoch: 50
+  wm_per_epoch: 5000
+  agent_per_epoch: 5000
   wm_path: ./checkpoints/${game}/world_model
   agent_path: ./checkpoints/${game}/agent
 

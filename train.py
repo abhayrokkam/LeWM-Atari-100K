@@ -77,6 +77,7 @@ def collect_real_interactions(
 def train_world_model(
         world_model,
         dataset,
+        num_steps,
         loader_cfg,
         trainer_cfg,
         loss_weights,
@@ -86,6 +87,7 @@ def train_world_model(
 ):
     """
     """
+    dataset.num_batches = num_steps
     dataset.refresh()
 
     world_model.to(device)
@@ -261,7 +263,7 @@ def eval_agent(
     
     return result
 
-@hydra.main(version_base=None, config_path='./config', config_name='dummy')
+@hydra.main(version_base=None, config_path='./config', config_name='config')
 def run(cfg):
     # Seeding
     random.seed(cfg.seed)
@@ -346,62 +348,106 @@ def run(cfg):
     agent_ckp_dir = Path(cfg.checkpointing.agent_path)
     agent_ckp_dir.mkdir(parents=True, exist_ok=True)
 
+    # Warm-up
+    warmup_interactions = cfg.collection_schedule.warmup_interactions
+    obs, obs_history = collect_real_interactions(
+        num_interactions=warmup_interactions,
+        is_random=True,
+        obs=obs,
+        agent=agent,
+        obs_history=obs_history,
+        world_model=world_model,
+        env=atari_env,
+        writer=replay_writer,
+        device=cfg.device,
+    )
+    total_collected_interactions += warmup_interactions
+
+    print("warm-up collection complete. size: ", replay_writer.size)
+
+    wm_losses = train_world_model(
+        world_model=world_model,
+        dataset=dataset,
+        num_steps=cfg.wm_schedule.warmup_steps,
+        loader_cfg=cfg.loader,
+        trainer_cfg=cfg.trainer,
+        loss_weights=cfg.loss_weights,
+        history_size=cfg.history_size,
+        optimizer=wm_optimizer,
+        device=cfg.device,
+    )
+
+    log_wandb(
+        wandb_run,
+        {
+            'replay/collection_size': replay_writer.size,
+            **{
+                f"world_model/{key}": value
+                for key, value in wm_losses.items()
+            },
+        },
+        0,
+    )
+
+    print("world model warm-up complete. losses:")
+    print(wm_losses)
+
+    num_training_epochs = (
+        cfg.collection_schedule.collection_limit - total_collected_interactions
+    ) // collection_per_epoch
+
     # Training Loop
-    for epoch_idx in range(cfg.trainer.total_epochs):
+    for epoch_idx in range(num_training_epochs):
         
         epoch_num = epoch_idx+1
-        print("running epoch: ", epoch_num)
+        should_log = epoch_num % 100 == 0
+        if should_log:
+            print("running epoch: ", epoch_num)
 
         # Collection
-        if (epoch_num < cfg.collection_schedule.random_collection_epochs):
-            is_random = True
-        else:
-            is_random = False
+        total_collected_interactions += collection_per_epoch
+        obs, obs_history = collect_real_interactions(
+            num_interactions=collection_per_epoch,
+            is_random=False,
+            obs=obs,
+            agent=agent,
+            obs_history=obs_history,
+            world_model=world_model,
+            env=atari_env,
+            writer=replay_writer,
+            device=cfg.device,
+        )
 
-        if total_collected_interactions < cfg.collection_schedule.collection_limit:
-            total_collected_interactions += collection_per_epoch  
-            obs, obs_history = collect_real_interactions(
-                num_interactions=collection_per_epoch,
-                is_random=is_random,
-                obs=obs,
-                agent=agent,
-                obs_history=obs_history,
-                world_model=world_model,
-                env=atari_env,
-                writer=replay_writer,
-                device=cfg.device,
-            )
-
+        if should_log:
             log_wandb(
                 wandb_run,
                 {'replay/collection_size': replay_writer.size},
-                epoch_idx
+                epoch_num
             )
-
             print("collection complete. size: ", replay_writer.size)
         
         # Training World Model
-        if cfg.wm_schedule.start_epoch <= (epoch_num) < cfg.wm_schedule.stop_epoch:
-            wm_losses = train_world_model(
-                world_model=world_model,
-                dataset=dataset,
-                loader_cfg=cfg.loader,
-                trainer_cfg=cfg.trainer,
-                loss_weights=cfg.loss_weights,
-                history_size=cfg.history_size,
-                optimizer=wm_optimizer,
-                device=cfg.device,
-            )
+        wm_losses = train_world_model(
+            world_model=world_model,
+            dataset=dataset,
+            num_steps=cfg.wm_schedule.steps_per_epoch,
+            loader_cfg=cfg.loader,
+            trainer_cfg=cfg.trainer,
+            loss_weights=cfg.loss_weights,
+            history_size=cfg.history_size,
+            optimizer=wm_optimizer,
+            device=cfg.device,
+        )
 
+        if should_log:
             log_wandb(
                 wandb_run,
                 {
                     f"world_model/{key}": value
                     for key, value in wm_losses.items()
                 },
-                epoch_idx
+                epoch_num
             )
-        
             print("world model training complete. losses:")
             print(wm_losses)
 
@@ -412,23 +458,22 @@ def run(cfg):
             torch.save(world_model.state_dict(), wm_ckp_path)
         
         # Training Agent
-        if(epoch_num >= cfg.agent_trainer.agent_start_epoch):
-            agent_losses = train_agent(
-                agent=agent,
-                optimizer=agent_optimizer,
-                trainer_cfg=cfg.agent_trainer,
-                imagination_env=imagination_env,
-            )
+        agent_losses = train_agent(
+            agent=agent,
+            optimizer=agent_optimizer,
+            trainer_cfg=cfg.agent_trainer,
+            imagination_env=imagination_env,
+        )
 
+        if should_log:
             log_wandb(
                 wandb_run,
                 {
                     f"agent/{key}": value
                     for key, value in agent_losses.items()
                 },
-                epoch_idx
+                epoch_num
             )
-
             print("agent training done. losses: ")
             print(agent_losses)
 
@@ -455,7 +500,7 @@ def run(cfg):
                     f"sanity_eval/{key}": value
                     for key, value in sanity_eval.items()
                 },
-                epoch_idx
+                epoch_num
             )
             print("sanity eval complete. results:")
             print(sanity_eval)
