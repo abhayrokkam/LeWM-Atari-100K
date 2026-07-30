@@ -173,6 +173,7 @@ def train_agent(
             torch.nn.utils.clip_grad_norm_(agent.parameters(), clip_val)
         
         optimizer.step()
+        agent.update_critic_target(trainer_cfg.target_decay)
         agent.clear()
 
         detached_metrics = {
@@ -333,7 +334,7 @@ def run(cfg):
         cfg.trainer.optimizer,
     )
     agent_optimizer = build_optimizer(
-        agent.parameters(),
+        (parameter for parameter in agent.parameters() if parameter.requires_grad),
         cfg.agent_trainer.optimizer,
     )
 
