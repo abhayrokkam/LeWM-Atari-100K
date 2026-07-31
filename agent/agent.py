@@ -377,6 +377,7 @@ class Agent(nn.Module):
         advantage = lambda_returns - vals
 
         valid_count = mask.sum().clamp_min(1.0)
+        imagination_reward_mean = (rewards * mask).sum() / valid_count
 
         log_prob = dist.log_prob(actions)
         entropy = dist.entropy()
@@ -402,6 +403,7 @@ class Agent(nn.Module):
             "loss_values": loss_values.detach(),
             "loss_entropy": loss_entropy.detach(),
             "policy_entropy": entropy.detach(),
+            "mean_imagine_rew": imagination_reward_mean.detach(),
             "valid_steps": valid_count.detach(),
         }
 
