@@ -2,8 +2,8 @@ _target_: agent.agent.Agent
 
 input_dim: ${embed_dim}
 hidden_dim: ${eval:${embed_dim} * 2}
-num_envs: 256
-rollout_steps: 20
+num_envs: 1024
+rollout_steps: 15
 burn_in_len: 3
 num_actions: ???
 device: ${device}

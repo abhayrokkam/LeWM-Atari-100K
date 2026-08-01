@@ -136,6 +136,7 @@ class ActorCritic(nn.Module):
         return self.lstm.weight_hh.device
 
     def decode_value(self, val_logit):
+        val_logit = val_logit.float()
         value = (val_logit.softmax(dim=-1) * self.value_bins).sum(dim=-1)
         return symexp(value)
 
@@ -255,7 +256,7 @@ class Agent(nn.Module):
         if deterministic:
             action = torch.argmax(act_logit, dim=-1)
         else:
-            action = Categorical(logits=act_logit).sample()
+            action = Categorical(logits=act_logit.float()).sample()
         
         return int(action.item())
 
@@ -300,7 +301,7 @@ class Agent(nn.Module):
             if step > 0:
                 all_val_bootstraps[-1] = val.detach().clone()
 
-            action = Categorical(logits=act_logit).sample()
+            action = Categorical(logits=act_logit.float()).sample()
 
             with torch.no_grad():
                 obs, rew, terminated, truncated, info = imagination_env.step(action)
@@ -356,11 +357,11 @@ class Agent(nn.Module):
         rewards = rollout["rewards"]
         truncated = rollout["truncated"]
         terminated = rollout["terminated"]
-        act_logits = rollout["act_logits"]
-        val_logits = rollout["val_logits"]
+        act_logits = rollout["act_logits"].float()
+        val_logits = rollout["val_logits"].float()
         vals = self.model.decode_value(val_logits)
-        target_vals = self.model.decode_value(rollout["target_val_logits"])
-        val_bootstraps = rollout["val_bootstraps"]
+        target_vals = self.model.decode_value(rollout["target_val_logits"].float())
+        val_bootstraps = rollout["val_bootstraps"].float()
         mask = rollout["mask"].float()
 
         dist = Categorical(logits=act_logits)

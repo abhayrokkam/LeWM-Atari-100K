@@ -1,5 +1,7 @@
 import torch
 
+from atari.preprocess import normalize_obs
+
 class ImaginationEnv:
     """
     Batched Env
@@ -24,19 +26,9 @@ class ImaginationEnv:
 
     @torch.no_grad()
     def _sample_context(self, batch_size):
-        batch = self.dataset.sample_batch(batch_size)
-        obs = batch['obs']
-        actions = batch['action']
-
-        batch_idx = torch.arange(batch_size).unsqueeze(1)
-        start = torch.randint(
-            obs.shape[1] - self.history_size + 1,
-            (batch_size, 1),
-        )
-        time_idx = start + torch.arange(self.history_size).unsqueeze(0)
-
-        obs = obs[batch_idx, time_idx].to(self.device).float()
-        actions = actions[batch_idx, time_idx].to(self.device).long()
+        batch = self.dataset.sample_context(batch_size, self.history_size)
+        obs = normalize_obs(batch['obs'].to(self.device, non_blocking=True))
+        actions = batch['action'].to(self.device, non_blocking=True).long()
         
         emb = self.world_model.encode(obs)
         act_emb = self.world_model.encode_action(actions)
@@ -56,8 +48,8 @@ class ImaginationEnv:
         next_emb, reward_logits, done_logits = self.world_model.transition(self.emb_history, self.emb_act_history)
         next_emb = next_emb.squeeze(1)
         
-        reward = torch.distributions.Categorical(logits=reward_logits.squeeze(1)).sample().float() - 1
-        terminated = torch.distributions.Categorical(logits=done_logits.squeeze(1)).sample().bool()
+        reward = torch.distributions.Categorical(logits=reward_logits.squeeze(1).float()).sample().float() - 1
+        terminated = torch.distributions.Categorical(logits=done_logits.squeeze(1).float()).sample().bool()
         
         self.elapsed += 1
         truncated = self.elapsed >= self.max_horizon

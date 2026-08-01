@@ -96,22 +96,66 @@ class LeWM(nn.Module):
         Input: List of latents, actions embeddings
         Output: List of predicted latents, rewards, done flags
         """
-        _, t, _ = emb.shape
+        b, t, _ = emb.shape
         pred_emb = []
         pred_rew = []
         pred_don = []
-        
-        for step in range(1, t+1):
-            start_idx = max(0, step - history_size)
-            
-            ctx_emb = emb[:, start_idx:step, :]
-            ctx_act = act_emb[:, start_idx:step, :]
-            
+
+        prefix_steps = min(history_size - 1, t)
+        for step in range(1, prefix_steps + 1):
+            ctx_emb = emb[:, :step, :]
+            ctx_act = act_emb[:, :step, :]
+
             nxt_emb, nxt_rew, nxt_don = self.transition(ctx_emb, ctx_act)
 
             pred_emb.append(nxt_emb)
             pred_rew.append(nxt_rew)
             pred_don.append(nxt_don)
+
+        if t >= history_size:
+            num_windows = t - history_size + 1
+            ctx_emb = torch.stack(
+                [
+                    emb[:, step - history_size:step, :]
+                    for step in range(history_size, t + 1)
+                ],
+                dim=1,
+            )
+            ctx_act = torch.stack(
+                [
+                    act_emb[:, step - history_size:step, :]
+                    for step in range(history_size, t + 1)
+                ],
+                dim=1,
+            )
+
+            ctx_emb = rearrange(ctx_emb, "b w h d -> (b w) h d")
+            ctx_act = rearrange(ctx_act, "b w h d -> (b w) h d")
+            window_preds = self.predictor(ctx_emb, ctx_act)
+            window_preds = rearrange(
+                window_preds,
+                "(b w) h d -> b w h d",
+                b=b,
+                w=num_windows,
+            )
+
+            window_emb = []
+            for window_idx in range(num_windows):
+                projected = self.pred_proj(
+                    rearrange(window_preds[:, window_idx], "b h d -> (b h) d")
+                )
+                projected = rearrange(
+                    projected,
+                    "(b h) d -> b h d",
+                    b=b,
+                    h=history_size,
+                )
+                window_emb.append(projected[:, -1:, :])
+
+            nxt_emb = torch.cat(window_emb, dim=1)
+            pred_emb.append(nxt_emb)
+            pred_rew.append(self.predict_reward(nxt_emb.detach()))
+            pred_don.append(self.predict_done(nxt_emb.detach()))
 
         return torch.cat(pred_emb, dim=1), torch.cat(pred_rew, dim=1), torch.cat(pred_don, dim=1)
 

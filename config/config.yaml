@@ -58,13 +58,14 @@ collection_schedule:
   collection_per_epoch: 2
 
 wm_schedule:
-  warmup_steps: 5_000
+  warmup_steps: 7_500
   steps_per_epoch: 1
 
   refresh_dataset_every: 100 # obs collection
 
 agent_trainer:
-  steps_per_epoch: 1
+  steps_per_epoch: 2
+  precision: ${trainer.precision}
 
   gamma: 0.995
   lambda_: 0.95
@@ -113,13 +114,14 @@ replay:
   _target_: replay.replay.Replay 
   path: ./data/${game}.h5
   obs_shape: [3, "${img_size}", "${img_size}"]
+  capacity: ${collection_schedule.collection_limit}
+  device: ${device}
 
 # -----------------------------------------------------------------------------
 # Sequence dataset
 # -----------------------------------------------------------------------------
 dataset:
   _target_: replay.replay.ReplaySequenceDataset
-  path: ${replay.path}
   batch_size: ${loader.batch_size}
   num_batches: ${wm_schedule.steps_per_epoch}
   seq_len: 24

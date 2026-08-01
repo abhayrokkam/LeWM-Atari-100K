@@ -7,64 +7,92 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+
 class Replay:
-    """Simple inspectable one-game HDF5 replay store.
-
-    Transition-level datasets:
-        obs:         (N, H, W, C)
-        action:      (N,)
-        reward:      (N,)
-        done:        (N,)
-        episode_idx: (N,)
-        step_idx:    (N,)
-
-    Episode-level datasets:
-        ep_len:      (num_episodes,)
-        ep_offset:   (num_episodes,)
-    
-    mode='w' so that each time you run the train, the file is re-written, if 'a', its only append
-    """
+    """Preallocated in-memory replay with an inspectable HDF5 snapshot."""
 
     def __init__(
         self,
         path,
         obs_shape=(3, 224, 224),
+        capacity=100_000,
+        device="cuda",
         mode="w",
         metadata=None,
     ):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
-        self.obs_shape = tuple(obs_shape)
+        self.obs_shape = tuple(int(dim) for dim in obs_shape)
+        self.capacity = int(capacity)
+        self.device = torch.device(device)
+        self.metadata = metadata or {}
+
+        self.obs = torch.empty(
+            (self.capacity, *self.obs_shape),
+            dtype=torch.uint8,
+            device=self.device,
+        )
+        self.action = torch.empty(
+            self.capacity,
+            dtype=torch.uint8,
+            device=self.device,
+        )
+        self.reward = torch.empty(
+            self.capacity,
+            dtype=torch.float32,
+            device=self.device,
+        )
+        self.done = torch.empty(
+            self.capacity,
+            dtype=torch.bool,
+            device=self.device,
+        )
+        self.episode_idx = torch.empty(
+            self.capacity,
+            dtype=torch.int32,
+            device=self.device,
+        )
+        self.step_idx = torch.empty(
+            self.capacity,
+            dtype=torch.int32,
+            device=self.device,
+        )
+
         self.file = h5py.File(self.path, mode)
+        self._init_datasets()
 
-        if mode != "r":
-            self._init_datasets(metadata)
-            self._restore_episode_state()
+        self._total_steps = 0
+        self._flushed_steps = 0
+        self._episode_lengths = []
+        self._episode_offsets = []
+        self._current_episode_idx = None
+        self._need_new_episode = True
 
-    def _init_datasets(self, metadata=None):
+        if mode in {"a", "r"} and self.file["action"].shape[0] > 0:
+            self._restore()
+
+    def _init_datasets(self):
         if "obs" in self.file:
+            if self.file["obs"].dtype != np.dtype("uint8"):
+                raise ValueError("Existing replay observations must use uint8 storage")
             return
 
-        metadata = metadata or {}
         maxshape = (None,)
-
         self.file.create_dataset(
             "obs",
             shape=(0, *self.obs_shape),
             maxshape=(None, *self.obs_shape),
-            dtype="float32",
-            chunks=(1, *self.obs_shape),
+            dtype="uint8",
+            chunks=(min(32, self.capacity), *self.obs_shape),
         )
-
         self.file.create_dataset(
             "action",
             shape=(0,),
             maxshape=maxshape,
-            dtype="int64",
+            dtype="uint8",
             chunks=True,
         )
-
         self.file.create_dataset(
             "reward",
             shape=(0,),
@@ -72,31 +100,27 @@ class Replay:
             dtype="float32",
             chunks=True,
         )
-
         self.file.create_dataset(
             "done",
             shape=(0,),
             maxshape=maxshape,
-            dtype="int64",
+            dtype="bool",
             chunks=True,
         )
-
         self.file.create_dataset(
             "episode_idx",
             shape=(0,),
             maxshape=maxshape,
-            dtype="int64",
+            dtype="int32",
             chunks=True,
         )
-
         self.file.create_dataset(
             "step_idx",
             shape=(0,),
             maxshape=maxshape,
-            dtype="int64",
+            dtype="int32",
             chunks=True,
         )
-
         self.file.create_dataset(
             "ep_len",
             shape=(0,),
@@ -104,7 +128,6 @@ class Replay:
             dtype="int32",
             chunks=True,
         )
-
         self.file.create_dataset(
             "ep_offset",
             shape=(0,),
@@ -112,96 +135,109 @@ class Replay:
             dtype="int64",
             chunks=True,
         )
+        self.file.attrs["metadata_json"] = json.dumps(self.metadata, sort_keys=True)
 
-        self.file.attrs["metadata_json"] = json.dumps(metadata, sort_keys=True)
+    def _restore(self):
+        total_steps = int(self.file["action"].shape[0])
+        if total_steps > self.capacity:
+            raise ValueError("Existing replay is larger than the configured capacity")
 
-    def _restore_episode_state(self):
-        """Restore episode tracking when opening an existing replay file in append mode."""
+        for name in ("obs", "action", "reward", "done", "episode_idx", "step_idx"):
+            value = torch.from_numpy(np.asarray(self.file[name][:])).to(self.device)
+            getattr(self, name)[:total_steps].copy_(value)
 
-        if self.size == 0:
-            self._current_episode_idx = None
-            self._need_new_episode = True
-            return
+        self._total_steps = total_steps
+        self._flushed_steps = total_steps
+        self._episode_lengths = self.file["ep_len"][:].astype(np.int64).tolist()
+        self._episode_offsets = self.file["ep_offset"][:].astype(np.int64).tolist()
+        self.metadata = json.loads(self.file.attrs.get("metadata_json", "{}"))
 
-        if self.num_episodes == 0:
-            raise RuntimeError(
-                "Replay file has transitions but no episode metadata. "
-                "The file may be corrupted or from an older replay format."
-            )
-
-        last_done = bool(self.file["done"][-1])
-
-        if last_done:
-            self._current_episode_idx = None
-            self._need_new_episode = True
-        else:
-            self._current_episode_idx = self.num_episodes - 1
+        if total_steps > 0 and not bool(self.done[total_steps - 1]):
+            self._current_episode_idx = len(self._episode_lengths) - 1
             self._need_new_episode = False
 
     @property
     def size(self):
-        return int(self.file["action"].shape[0])
+        return min(self._total_steps, self.capacity)
+
+    @property
+    def total_steps(self):
+        return self._total_steps
 
     @property
     def num_episodes(self):
-        return int(self.file["ep_len"].shape[0])
+        return len(self._episode_lengths)
 
-    def _start_new_episode(self, offset):
-        episode_idx = self.num_episodes
+    @property
+    def episode_lengths(self):
+        return self._episode_lengths
 
-        self.file["ep_len"].resize((episode_idx + 1,))
-        self.file["ep_offset"].resize((episode_idx + 1,))
+    @property
+    def episode_offsets(self):
+        return self._episode_offsets
 
-        self.file["ep_len"][episode_idx] = 0
-        self.file["ep_offset"][episode_idx] = int(offset)
-
-        self._current_episode_idx = episode_idx
+    def _start_new_episode(self):
+        self._episode_offsets.append(self._total_steps)
+        self._episode_lengths.append(0)
+        self._current_episode_idx = len(self._episode_lengths) - 1
         self._need_new_episode = False
 
-    def append(
-        self,
-        obs,
-        action,
-        reward,
-        done,
-    ):
-        idx = self.size
+    def append(self, obs, action, reward, done):
+        if self._total_steps - self._flushed_steps >= self.capacity:
+            self.flush()
 
         if self._need_new_episode:
-            self._start_new_episode(offset=idx)
+            self._start_new_episode()
 
+        action = int(action)
+        if not 0 <= action <= 255:
+            raise ValueError(f"Action {action} cannot be represented as uint8")
+
+        idx = self._total_steps % self.capacity
         episode_idx = self._current_episode_idx
-        step_idx = int(self.file["ep_len"][episode_idx])
+        step_idx = self._episode_lengths[episode_idx]
 
-        for name in (
-            "obs",
-            "action",
-            "reward",
-            "done",
-            "episode_idx",
-            "step_idx",
-        ):
-            self.file[name].resize((idx + 1, *self.file[name].shape[1:]))
+        self.obs[idx].copy_(torch.as_tensor(obs, dtype=torch.uint8, device=self.device))
+        self.action[idx] = action
+        self.reward[idx] = float(reward)
+        self.done[idx] = bool(done)
+        self.episode_idx[idx] = episode_idx
+        self.step_idx[idx] = step_idx
 
-        self.file["obs"][idx] = np.asarray(obs, dtype=np.float32)
-        self.file["action"][idx] = int(action)
-        self.file["reward"][idx] = float(reward)
-        self.file["done"][idx] = int(done)
-
-        self.file["episode_idx"][idx] = int(episode_idx)
-        self.file["step_idx"][idx] = int(step_idx)
-
-        self.file["ep_len"][episode_idx] = step_idx + 1
+        self._episode_lengths[episode_idx] = step_idx + 1
+        self._total_steps += 1
 
         if done:
             self._current_episode_idx = None
             self._need_new_episode = True
 
     def flush(self):
+        if self._flushed_steps == self._total_steps:
+            return
+
+        start = self._flushed_steps
+        end = self._total_steps
+        indices = torch.arange(start, end, device=self.device) % self.capacity
+
+        for name in ("obs", "action", "reward", "done", "episode_idx", "step_idx"):
+            dataset = self.file[name]
+            dataset.resize((end, *dataset.shape[1:]))
+            value = getattr(self, name).index_select(0, indices).cpu().numpy()
+            dataset[start:end] = value
+
+        self._flushed_steps = end
+
+        num_episodes = self.num_episodes
+        self.file["ep_len"].resize((num_episodes,))
+        self.file["ep_offset"].resize((num_episodes,))
+        self.file["ep_len"][:] = np.asarray(self._episode_lengths, dtype=np.int32)
+        self.file["ep_offset"][:] = np.asarray(self._episode_offsets, dtype=np.int64)
         self.file.flush()
 
     def close(self):
-        self.file.close()
+        if self.file:
+            self.flush()
+            self.file.close()
 
     def __enter__(self):
         return self
@@ -209,53 +245,29 @@ class Replay:
     def __exit__(self, exc_type, exc, tb):
         self.close()
 
+
 class ReplaySequenceDataset(Dataset):
-    """Read-only Dataset that returns fixed-length replay sequences.
-
-    Each item contains, by default:
-
-        obs:    [T, C, H, W]
-        action: [T]
-        reward: [T]
-        done:   [T]
-
-    The replay file may also contain:
-        episode_idx: [T]
-        step_idx:    [T]
-
-    If allow_cross_episode=False (default), ep_offset and ep_len are 
-        used to avoid sequences that cross episode boundaries.
-
-    This dataset supports refresh() so it can be reused while the underlying
-    HDF5 replay file grows between training phases. Sequence starts are sampled
-    hierarchically by episode group, episode, and step instead of materializing
-    every valid start and its probability.
-
-    Important:
-        - Call refresh() only when no DataLoader workers are actively reading.
-        - The replay writer should call flush() before refresh().
-    """
+    """Sample fixed-length sequences directly from an in-memory replay."""
 
     def __init__(
         self,
-        path,
+        replay,
         seq_len: int,
         batch_size: int,
         num_batches: int,
         allow_cross_episode: bool = False,
         keys: Sequence[str] = ("obs", "action", "reward", "done"),
     ):
-        self.path = Path(path)
+        self.replay = replay
         self.seq_len = int(seq_len)
         self.batch_size = int(batch_size)
         self.num_batches = int(num_batches)
         self.keys = tuple(keys)
         self.allow_cross_episode = allow_cross_episode
 
-        self._file = None
-
         self.num_steps = 0
         self.num_episodes = 0
+        self.oldest_step = 0
         self.metadata = {}
         self.episode_lengths = np.array([], dtype=np.int64)
         self.episode_offsets = np.array([], dtype=np.int64)
@@ -266,34 +278,23 @@ class ReplaySequenceDataset(Dataset):
         self.refresh()
 
     def refresh(self):
-        """Refresh dataset metadata and resample sequence starts.
-
-        This should be called after the replay writer has appended new data and
-        flushed the HDF5 file.
-
-        This method closes any currently open read handle, reopens the file
-        briefly, reloads the replay length and episode metadata, rebuilds the
-        episode groups, and samples self.chosen_starts.
-        """
-        self.close()
-
-        with h5py.File(self.path, "r") as f:
-            self.num_steps = int(f["action"].shape[0])
-            self.num_episodes = int(f["ep_len"].shape[0])
-
-            metadata_json = f.attrs.get("metadata_json", "{}")
-            self.metadata = json.loads(metadata_json)
-
-            self.episode_lengths = np.asarray(f["ep_len"][:], dtype=np.int64)
-            self.episode_offsets = np.asarray(f["ep_offset"][:], dtype=np.int64)
-
+        self.num_steps = self.replay.total_steps
+        self.num_episodes = self.replay.num_episodes
+        self.oldest_step = max(0, self.num_steps - self.replay.capacity)
+        self.metadata = self.replay.metadata
+        self.episode_lengths = np.asarray(
+            self.replay.episode_lengths,
+            dtype=np.int64,
+        )
+        self.episode_offsets = np.asarray(
+            self.replay.episode_offsets,
+            dtype=np.int64,
+        )
         self.episode_groups, self.episode_group_weights = self._build_episode_groups()
         self.resample()
-
         return len(self.chosen_starts)
 
     def resample(self):
-        """Sample a new set of starts from the currently loaded metadata."""
         self.chosen_starts = self._sample_starts(
             self.batch_size * self.num_batches
         )
@@ -308,9 +309,13 @@ class ReplaySequenceDataset(Dataset):
         valid_groups = []
         valid_group_weights = []
 
+        episode_ends = self.episode_offsets + self.episode_lengths
+        available_offsets = np.maximum(self.episode_offsets, self.oldest_step)
+        available_lengths = np.maximum(episode_ends - available_offsets, 0)
+
         for episode_group, group_weight in zip(episode_groups, group_weights):
             episode_group = episode_group[
-                self.episode_lengths[episode_group] >= self.seq_len
+                available_lengths[episode_group] >= self.seq_len
             ]
             if len(episode_group) > 0:
                 valid_groups.append(episode_group)
@@ -324,10 +329,15 @@ class ReplaySequenceDataset(Dataset):
 
     def _sample_starts(self, count):
         if self.allow_cross_episode:
-            num_valid_starts = self.num_steps - self.seq_len + 1
+            num_valid_starts = self.num_steps - self.oldest_step - self.seq_len + 1
             if num_valid_starts <= 0:
                 return np.array([], dtype=np.int64)
-            return np.random.randint(0, num_valid_starts, size=count, dtype=np.int64)
+            return np.random.randint(
+                self.oldest_step,
+                self.oldest_step + num_valid_starts,
+                size=count,
+                dtype=np.int64,
+            )
 
         if len(self.episode_groups) == 0:
             return np.array([], dtype=np.int64)
@@ -338,6 +348,8 @@ class ReplaySequenceDataset(Dataset):
             p=self.episode_group_weights,
         )
         starts = np.empty(count, dtype=np.int64)
+        episode_ends = self.episode_offsets + self.episode_lengths
+        available_offsets = np.maximum(self.episode_offsets, self.oldest_step)
 
         for group_idx, episode_group in enumerate(self.episode_groups):
             sample_idx = np.flatnonzero(sampled_groups == group_idx)
@@ -345,67 +357,54 @@ class ReplaySequenceDataset(Dataset):
                 continue
 
             episode_idx = np.random.choice(episode_group, size=len(sample_idx))
-            num_episode_starts = self.episode_lengths[episode_idx] - self.seq_len + 1
+            num_episode_starts = (
+                episode_ends[episode_idx]
+                - available_offsets[episode_idx]
+                - self.seq_len
+                + 1
+            )
             relative_starts = (
                 np.random.random(len(sample_idx)) * num_episode_starts
             ).astype(np.int64)
-            starts[sample_idx] = self.episode_offsets[episode_idx] + relative_starts
+            starts[sample_idx] = available_offsets[episode_idx] + relative_starts
 
         return starts
 
-    def _ensure_open(self):
-        if self._file is None:
-            self._file = h5py.File(self.path, "r")
-        return self._file
+    def _get_batch(self, starts, seq_len):
+        if len(starts) == 0:
+            raise RuntimeError("Replay does not contain a complete sequence yet")
+
+        starts = torch.as_tensor(starts, dtype=torch.long, device=self.replay.device)
+        offsets = torch.arange(seq_len, device=self.replay.device)
+        indices = (starts.unsqueeze(1) + offsets) % self.replay.capacity
+        return {
+            key: getattr(self.replay, key)[indices]
+            for key in self.keys
+        }
 
     def __len__(self):
         return len(self.chosen_starts)
 
-    def _get_start(self, start):
-        end = start + self.seq_len
-
-        f = self._ensure_open()
-        sample = {}
-
-        for key in self.keys:
-            value = f[key][start:end]
-
-            if key == "obs":
-                tensor = torch.from_numpy(np.asarray(value)).float()
-
-            elif key in {"action", "done", "episode_idx", "step_idx"}:
-                tensor = torch.from_numpy(np.asarray(value)).long()
-
-            elif key == "reward":
-                tensor = torch.from_numpy(np.asarray(value)).float()
-
-            else:
-                tensor = torch.from_numpy(np.asarray(value))
-
-            sample[key] = tensor
-
-        return sample
-
     def __getitem__(self, idx):
-        return self._get_start(int(self.chosen_starts[idx]))
+        batch = self._get_batch(
+            np.asarray([self.chosen_starts[idx]], dtype=np.int64),
+            self.seq_len,
+        )
+        return {key: value[0] for key, value in batch.items()}
 
     def sample_batch(self, count):
+        return self._get_batch(self._sample_starts(count), self.seq_len)
+
+    def sample_context(self, count, history_size):
+        if history_size > self.seq_len:
+            raise ValueError("history_size cannot exceed the replay sequence length")
+
         starts = self._sample_starts(count)
-        samples = [self._get_start(int(start)) for start in starts]
-        return {
-            key: torch.stack([sample[key] for sample in samples])
-            for key in self.keys
-        }
+        offsets = torch.randint(
+            self.seq_len - history_size + 1,
+            (count,),
+        ).numpy()
+        return self._get_batch(starts + offsets, history_size)
 
     def close(self):
-        if self._file is not None:
-            self._file.close()
-            self._file = None
-
-    def __getstate__(self):
-        state = self.__dict__.copy()
-        state["_file"] = None
-        return state
-
-    def __del__(self):
-        self.close()
+        pass

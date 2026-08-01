@@ -7,11 +7,13 @@ import numpy as np
 import torch
 
 import stable_pretraining
+from atari.preprocess import normalize_obs
 
 @hydra.main(version_base=None, config_path='./config', config_name='config')
 def run(cfg):
     np.random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
+    torch.set_float32_matmul_precision("high")
 
     atari_env = hydra.utils.instantiate(cfg.env.eval)
     num_actions = atari_env.num_actions
@@ -66,8 +68,13 @@ def run(cfg):
 
         while not done:
             obs = torch.from_numpy(obs).unsqueeze(0).unsqueeze(0).to(cfg.device)
+            obs = normalize_obs(obs)
 
-            with torch.no_grad():
+            with torch.no_grad(), torch.autocast(
+                device_type=torch.device(cfg.device).type,
+                dtype=torch.bfloat16,
+                enabled=(cfg.trainer.precision == 'bf16-mixed'),
+            ):
                 emb = world_model.encode(obs)
                 emb = emb.squeeze(1)
                 action = agent.act(

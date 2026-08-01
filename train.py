@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 import stable_pretraining
+from atari.preprocess import normalize_obs
 from lewm.imagination import ImaginationEnv
 from utils import build_optimizer, try_wandb_init, log_wandb
 
@@ -20,32 +21,47 @@ def collect_real_interactions(
         world_model,
         env,
         writer,
-        device
+        device,
+        precision,
 ):
     """
     collect given number of real interactions
     """
     agent.eval()
     world_model.eval()
+    device_type = torch.device(device).type
+    amp_enabled = precision == 'bf16-mixed'
 
     if not is_random:
         agent.reset(1)
         if obs_history:
             context = torch.from_numpy(np.stack(obs_history)).unsqueeze(0).to(device)
-            context_emb = world_model.encode(context)
-            agent.burn_in(context_emb)
+            context = normalize_obs(context)
+            with torch.autocast(
+                device_type=device_type,
+                dtype=torch.bfloat16,
+                enabled=amp_enabled,
+            ):
+                context_emb = world_model.encode(context)
+                agent.burn_in(context_emb)
 
     for _ in range(num_interactions):
         if is_random:
             action = random.randint(0, env.num_actions - 1)
         else:
             obs_tensor = torch.from_numpy(obs).unsqueeze(0).unsqueeze(0).to(device)
-            emb = world_model.encode(obs_tensor)
-            emb = emb.squeeze(1)
-            action = agent.act(
-                emb,
-                deterministic=False,
-            )
+            obs_tensor = normalize_obs(obs_tensor)
+            with torch.autocast(
+                device_type=device_type,
+                dtype=torch.bfloat16,
+                enabled=amp_enabled,
+            ):
+                emb = world_model.encode(obs_tensor)
+                emb = emb.squeeze(1)
+                action = agent.act(
+                    emb,
+                    deterministic=False,
+                )
 
         next_obs, reward, terminated, truncated, _ = env.step(int(action))
 
@@ -67,7 +83,6 @@ def collect_real_interactions(
             if not is_random:
                 agent.reset(1)
 
-    writer.flush()
     if not is_random:
         agent.clear()
     
@@ -76,7 +91,6 @@ def collect_real_interactions(
 def train_world_model(
         world_model,
         dataset,
-        dataloader,
         num_steps,
         trainer_cfg,
         loss_weights,
@@ -84,22 +98,21 @@ def train_world_model(
         optimizer,
         device,
         refresh_dataset=True,
+        track_metrics=True,
 ):
     """
     """
-    dataset.num_batches = num_steps
     if refresh_dataset:
         dataset.refresh()
-    else:
-        dataset.resample()
 
     world_model.train()
 
     global_loss_tracker = None
     num_total_batches = 0
 
-    for batch in dataloader:
-        observations = batch['obs'].to(device, non_blocking=True).float()
+    for _ in range(num_steps):
+        batch = dataset.sample_batch(dataset.batch_size)
+        observations = normalize_obs(batch['obs'].to(device, non_blocking=True))
         actions = batch['action'].to(device, non_blocking=True).long()
         rewards = batch['reward'].to(device, non_blocking=True).float()
         dones = batch['done'].to(device, non_blocking=True).float()
@@ -129,21 +142,28 @@ def train_world_model(
 
         optimizer.step()
 
-        detached_losses = {
-            name: float(value.detach().clone().cpu())
-            for name, value in losses.items()
-        }
+        if track_metrics:
+            detached_losses = {
+                name: value.detach().float()
+                for name, value in losses.items()
+            }
 
-        if global_loss_tracker is None:
-            global_loss_tracker = {name: 0.0 for name in detached_losses}
-        
-        for name, value in detached_losses.items():
-            global_loss_tracker[name] += value
+            if global_loss_tracker is None:
+                global_loss_tracker = {
+                    name: torch.zeros_like(value)
+                    for name, value in detached_losses.items()
+                }
+
+            for name, value in detached_losses.items():
+                global_loss_tracker[name].add_(value)
         
         num_total_batches += 1
     
+    if not track_metrics:
+        return {}
+
     return {
-        name: value / num_total_batches
+        name: float((value / num_total_batches).cpu())
         for name, value in global_loss_tracker.items()
     }
 
@@ -151,7 +171,8 @@ def train_agent(
         agent,
         optimizer,
         trainer_cfg,
-        imagination_env
+        imagination_env,
+        track_metrics=True,
 ):
     """
     """
@@ -162,7 +183,12 @@ def train_agent(
     num_steps = 0
 
     for _ in range(trainer_cfg.steps_per_epoch):
-        rollout = agent.imagine(imagination_env)
+        with torch.autocast(
+            device_type=imagination_env.device.type,
+            dtype=torch.bfloat16,
+            enabled=(trainer_cfg.precision == 'bf16-mixed'),
+        ):
+            rollout = agent.imagine(imagination_env)
         loss, metrics = agent.loss(rollout, trainer_cfg)
 
         optimizer.zero_grad()
@@ -176,23 +202,28 @@ def train_agent(
         agent.update_critic_target(trainer_cfg.target_decay)
         agent.clear()
 
-        detached_metrics = {
-            name: float(value.detach().cpu())
-            for name, value in metrics.items()
-        }
-
-        if metric_tracker is None:
-            metric_tracker = {
-                name: 0.0 for name in detached_metrics
+        if track_metrics:
+            detached_metrics = {
+                name: value.detach().float()
+                for name, value in metrics.items()
             }
 
-        for name, value in detached_metrics.items():
-            metric_tracker[name] += value
+            if metric_tracker is None:
+                metric_tracker = {
+                    name: torch.zeros_like(value)
+                    for name, value in detached_metrics.items()
+                }
+
+            for name, value in detached_metrics.items():
+                metric_tracker[name].add_(value)
 
         num_steps += 1
 
+    if not track_metrics:
+        return {}
+
     return {
-        name: value / num_steps
+        name: float((value / num_steps).cpu())
         for name, value in metric_tracker.items()
     }
 
@@ -204,11 +235,13 @@ def eval_agent(
         env_cfg,
         device,
         seed,
+        precision,
 ):
     """
     """
     world_model.eval()
     agent.eval()
+    device_type = torch.device(device).type
 
     reward_history = []
     length_history = []
@@ -228,8 +261,13 @@ def eval_agent(
 
             while not done:
                 obs = torch.from_numpy(obs).unsqueeze(0).unsqueeze(0).to(device)
+                obs = normalize_obs(obs)
 
-                with torch.no_grad():
+                with torch.no_grad(), torch.autocast(
+                    device_type=device_type,
+                    dtype=torch.bfloat16,
+                    enabled=(precision == 'bf16-mixed'),
+                ):
                     emb = world_model.encode(obs)
                     emb = emb.squeeze(1)
                     action = agent.act(
@@ -265,6 +303,7 @@ def run(cfg):
     random.seed(cfg.seed)
     np.random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
+    torch.set_float32_matmul_precision("high")
 
     if torch.cuda.is_available():
         torch.cuda.manual_seed(cfg.seed)
@@ -301,12 +340,7 @@ def run(cfg):
     replay_writer = hydra.utils.instantiate(cfg.replay)
 
     # Dataset
-    dataset = hydra.utils.instantiate(cfg.dataset)
-    dataloader = torch.utils.data.DataLoader(
-        dataset=dataset,
-        drop_last=True,
-        **cfg.loader,
-    )
+    dataset = hydra.utils.instantiate(cfg.dataset, replay=replay_writer)
 
     # Imagination Env
     imagination_env = ImaginationEnv(
@@ -361,15 +395,16 @@ def run(cfg):
         env=atari_env,
         writer=replay_writer,
         device=cfg.device,
+        precision=cfg.trainer.precision,
     )
     total_collected_interactions += warmup_interactions
 
     print("warm-up collection complete. size: ", replay_writer.size)
 
+    replay_writer.flush()
     wm_losses = train_world_model(
         world_model=world_model,
         dataset=dataset,
-        dataloader=dataloader,
         num_steps=cfg.wm_schedule.warmup_steps,
         trainer_cfg=cfg.trainer,
         loss_weights=cfg.loss_weights,
@@ -417,6 +452,7 @@ def run(cfg):
             env=atari_env,
             writer=replay_writer,
             device=cfg.device,
+            precision=cfg.trainer.precision,
         )
 
         if should_log:
@@ -428,19 +464,23 @@ def run(cfg):
             print("collection complete. size: ", replay_writer.size)
         
         # Training World Model
+        refresh_dataset = (
+            total_collected_interactions % cfg.wm_schedule.refresh_dataset_every == 0
+        )
+        if refresh_dataset:
+            replay_writer.flush()
+
         wm_losses = train_world_model(
             world_model=world_model,
             dataset=dataset,
-            dataloader=dataloader,
             num_steps=cfg.wm_schedule.steps_per_epoch,
             trainer_cfg=cfg.trainer,
             loss_weights=cfg.loss_weights,
             history_size=cfg.history_size,
             optimizer=wm_optimizer,
             device=cfg.device,
-            refresh_dataset=(
-                total_collected_interactions % cfg.wm_schedule.refresh_dataset_every == 0
-            ),
+            refresh_dataset=refresh_dataset,
+            track_metrics=should_log,
         )
 
         if should_log:
@@ -457,6 +497,7 @@ def run(cfg):
 
         # Checkpointing World Model
         if((epoch_num) % cfg.checkpointing.wm_per_epoch == 0):
+            replay_writer.flush()
             file_name = f"epoch_{epoch_num}.pt"
             wm_ckp_path = wm_ckp_dir / file_name
             torch.save(world_model.state_dict(), wm_ckp_path)
@@ -467,6 +508,7 @@ def run(cfg):
             optimizer=agent_optimizer,
             trainer_cfg=cfg.agent_trainer,
             imagination_env=imagination_env,
+            track_metrics=should_log,
         )
 
         if should_log:
@@ -483,6 +525,7 @@ def run(cfg):
 
         # Checkpointing Agent
         if((epoch_num) % cfg.checkpointing.agent_per_epoch == 0):
+            replay_writer.flush()
             file_name = f"epoch_{epoch_num}.pt"
             agent_ckp_path = agent_ckp_dir / file_name
             torch.save(agent.state_dict(), agent_ckp_path)
@@ -497,6 +540,7 @@ def run(cfg):
                 env_cfg=cfg.env.eval,
                 device=cfg.device,
                 seed=cfg.seed,
+                precision=cfg.trainer.precision,
             )
             log_wandb(
                 wandb_run,
@@ -510,6 +554,7 @@ def run(cfg):
             print(sanity_eval)
 
     # Checkpointing Final World Model
+    replay_writer.flush()
     file_name = f"final.pt"
     wm_ckp_path = wm_ckp_dir / file_name
     torch.save(world_model.state_dict(), wm_ckp_path)

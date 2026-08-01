@@ -87,10 +87,10 @@ class AtariEnv:
         self.num_actions = self.action_space.n
 
         self.observation_space = Box(
-            low=-np.inf,
-            high=np.inf,
+            low=0,
+            high=255,
             shape=(3, processed_img_size, processed_img_size),
-            dtype=np.float32,
+            dtype=np.uint8,
         )
 
         self.episode_return = 0.0
@@ -101,7 +101,7 @@ class AtariEnv:
     def _process_obs(self,obs):
         batch = {'obs': _to_chw(obs)}
         batch = self.preprocessor(batch)
-        return batch['obs'].cpu().float().numpy()
+        return batch['obs'].cpu().numpy()
 
     def reset(self, seed = None):
         """
