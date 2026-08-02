@@ -8,6 +8,25 @@ from .modules import SIGReg
 def detach_clone(v):
     return v.detach().clone() if torch.is_tensor(v) else v
 
+def symlog(x):
+    return x.sign() * torch.log1p(x.abs())
+
+def symexp(x):
+    return x.sign() * torch.expm1(x.abs())
+
+def two_hot(x, bins):
+    x = x.clamp(bins[0], bins[-1])
+    position = (x - bins[0]) / (bins[-1] - bins[0]) * (bins.numel() - 1)
+    lower = position.floor().long()
+    upper = position.ceil().long()
+    upper_weight = position - lower
+    lower_weight = 1 - upper_weight
+
+    return (
+        F.one_hot(lower, bins.numel()) * lower_weight.unsqueeze(-1)
+        + F.one_hot(upper, bins.numel()) * upper_weight.unsqueeze(-1)
+    )
+
 class LeWM(nn.Module):
     """
     """
@@ -32,6 +51,10 @@ class LeWM(nn.Module):
         self.pred_proj = pred_proj or nn.Identity()
 
         self.sigreg = SIGReg()
+
+        reward_bins = torch.linspace(-15, 15, 255)
+        self.register_buffer("reward_bins", reward_bins)
+        self.register_buffer("reward_bins_linear", symexp(reward_bins))
 
     def encode(self, pixels):
         """
@@ -61,19 +84,25 @@ class LeWM(nn.Module):
         preds = self.pred_proj(rearrange(preds, "b t d -> (b t) d"))                    # (b, t, z) -> (bt, z) -> (bt, z)
         return rearrange(preds, "(b t) d -> b t d", b=emb.size(0))                      # (bt, z) -> (b, t, z)
 
-    def predict_reward(self, emb):
+    def predict_reward(self, emb, act_emb, next_emb):
         """
-        Input: Latent, Encoded action
-        Output: Predicted reward class logits
+        Input: Current latent, encoded action, next latent
+        Output: Predicted reward distribution logits
         """
-        return self.reward_head(emb)                                                    # (b, t, z) -> (b, t, 3)
+        transition = torch.cat([emb, act_emb, next_emb], dim=-1)
+        return self.reward_head(transition)                                             # (b, t, 3z) -> (b, t, 255)
 
-    def predict_done(self, emb):
+    def decode_reward(self, reward_logits):
+        reward_probs = reward_logits.float().softmax(dim=-1)
+        return (reward_probs * self.reward_bins_linear).sum(dim=-1)
+
+    def predict_done(self, emb, act_emb, next_emb):
         """
-        Input: Latent, Encoded action
+        Input: Current latent, encoded action, next latent
         Output: Predicted termination class logits
         """
-        return self.done_head(emb)                                                      # (b, t, z) -> (b, t, 2)
+        transition = torch.cat([emb, act_emb, next_emb], dim=-1)
+        return self.done_head(transition)                                               # (b, t, 3z) -> (b, t, 2)
 
     ##################
     ## Interactions ##
@@ -86,31 +115,34 @@ class LeWM(nn.Module):
         """
         nxt_emb = self.predict(emb, act_emb)[:, -1, :].unsqueeze(1)                     # (b, t, z), (b, t, z) -> (b, z) -> (b, 1, z)
         
-        nxt_rew = self.predict_reward(nxt_emb.detach())                                 # (b, 1, 3)
-        nxt_don = self.predict_done(nxt_emb.detach())                                   # (b, 1, 2)
+        current_emb = emb[:, -1:, :].detach()
+        current_act_emb = act_emb[:, -1:, :].detach()
+
+        next_emb = nxt_emb.detach()
+        nxt_rew = self.predict_reward(
+            current_emb,
+            current_act_emb,
+            next_emb,
+        )                                                                               # (b, 1, 255)
+        nxt_don = self.predict_done(current_emb, current_act_emb, next_emb)             # (b, 1, 2)
         
         return nxt_emb, nxt_rew, nxt_don
     
     def predicted_sequence(self, emb, act_emb, history_size: int = 3):
         """
         Input: List of latents, actions embeddings
-        Output: List of predicted latents, rewards, done flags
+        Output: Predicted latents
         """
         b, t, _ = emb.shape
         pred_emb = []
-        pred_rew = []
-        pred_don = []
 
         prefix_steps = min(history_size - 1, t)
         for step in range(1, prefix_steps + 1):
             ctx_emb = emb[:, :step, :]
             ctx_act = act_emb[:, :step, :]
 
-            nxt_emb, nxt_rew, nxt_don = self.transition(ctx_emb, ctx_act)
-
+            nxt_emb = self.predict(ctx_emb, ctx_act)[:, -1:, :]
             pred_emb.append(nxt_emb)
-            pred_rew.append(nxt_rew)
-            pred_don.append(nxt_don)
 
         if t >= history_size:
             num_windows = t - history_size + 1
@@ -154,10 +186,8 @@ class LeWM(nn.Module):
 
             nxt_emb = torch.cat(window_emb, dim=1)
             pred_emb.append(nxt_emb)
-            pred_rew.append(self.predict_reward(nxt_emb.detach()))
-            pred_don.append(self.predict_done(nxt_emb.detach()))
 
-        return torch.cat(pred_emb, dim=1), torch.cat(pred_rew, dim=1), torch.cat(pred_don, dim=1)
+        return torch.cat(pred_emb, dim=1)
 
     def loss(
             self,
@@ -177,15 +207,28 @@ class LeWM(nn.Module):
         """
         emb = self.encode(observations)
         act_emb = self.encode_action(actions)
-        pred_emb, pred_rew, pred_done = self.predicted_sequence(emb, act_emb, history_size)
+        pred_emb = self.predicted_sequence(emb, act_emb, history_size)
 
         pred_loss = (detach_clone(emb[:, 1:, :]) - pred_emb[:, :-1, :]).pow(2).mean()
         sigreg_loss = self.sigreg(emb.transpose(0, 1))
 
-        reward_targets = detach_clone(rewards).sign().long() + 1
+        pred_rew = self.predict_reward(
+            emb[:, :-1, :],
+            act_emb[:, :-1, :],
+            emb[:, 1:, :],
+        )
+        reward_targets = two_hot(symlog(detach_clone(rewards[:, :-1])), self.reward_bins)
+
+        done_next_emb = torch.cat([emb[:, 1:, :], pred_emb[:, -1:, :]], dim=1)
+        pred_done = self.predict_done(
+            emb,
+            act_emb,
+            done_next_emb,
+        )
         done_targets = detach_clone(dones).long()
 
-        rew_loss = F.cross_entropy(pred_rew.transpose(1, 2), reward_targets)
+        reward_log_probs = F.log_softmax(pred_rew.float(), dim=-1)
+        rew_loss = -(reward_targets * reward_log_probs).sum(dim=-1).mean()
         don_loss = F.cross_entropy(pred_done.transpose(1, 2), done_targets)
 
         total_loss = (

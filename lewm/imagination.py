@@ -48,8 +48,8 @@ class ImaginationEnv:
         next_emb, reward_logits, done_logits = self.world_model.transition(self.emb_history, self.emb_act_history)
         next_emb = next_emb.squeeze(1)
         
-        reward = torch.distributions.Categorical(logits=reward_logits.squeeze(1).float()).sample().float() - 1
-        terminated = torch.distributions.Categorical(logits=done_logits.squeeze(1).float()).sample().bool()
+        reward = self.world_model.decode_reward(reward_logits).squeeze(1)
+        terminated = done_logits.squeeze(1).argmax(dim=-1).bool()
         
         self.elapsed += 1
         truncated = self.elapsed >= self.max_horizon

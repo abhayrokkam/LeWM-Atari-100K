@@ -32,18 +32,20 @@ def collect_real_interactions(
     device_type = torch.device(device).type
     amp_enabled = precision == 'bf16-mixed'
 
-    if not is_random:
-        agent.reset(1)
-        if obs_history:
-            context = torch.from_numpy(np.stack(obs_history)).unsqueeze(0).to(device)
-            context = normalize_obs(context)
-            with torch.autocast(
-                device_type=device_type,
-                dtype=torch.bfloat16,
-                enabled=amp_enabled,
-            ):
-                context_emb = world_model.encode(context)
-                agent.burn_in(context_emb)
+    # LSTM reset, observation history, and burn-in are disabled
+
+    # if not is_random:
+        # agent.reset(1)
+        # if obs_history:
+        #     context = torch.from_numpy(np.stack(obs_history)).unsqueeze(0).to(device)
+        #     context = normalize_obs(context)
+        #     with torch.autocast(
+        #         device_type=device_type,
+        #         dtype=torch.bfloat16,
+        #         enabled=amp_enabled,
+        #     ):
+        #         context_emb = world_model.encode(context)
+        #         agent.burn_in(context_emb)
 
     for _ in range(num_interactions):
         if is_random:
@@ -73,18 +75,22 @@ def collect_real_interactions(
             done,
         )
 
-        obs_history.append(obs)
-        obs_history = obs_history[-agent.burn_in_len:]
+        # LSTM-only observation history management is disabled
+
+        # obs_history.append(obs)
+        # obs_history = obs_history[-agent.burn_in_len:]
+
         obs = next_obs
         
         if terminated or truncated:
             obs, _ = env.reset()
-            obs_history = []
-            if not is_random:
-                agent.reset(1)
 
-    if not is_random:
-        agent.clear()
+            # obs_history = []
+            # if not is_random:
+            #     agent.reset(1)
+
+    # if not is_random:
+    #     agent.clear()
     
     return obs, obs_history
 
@@ -169,7 +175,8 @@ def train_world_model(
 
 def train_agent(
         agent,
-        optimizer,
+        actor_optimizer,
+        critic_optimizer,
         trainer_cfg,
         imagination_env,
         track_metrics=True,
@@ -189,18 +196,34 @@ def train_agent(
             enabled=(trainer_cfg.precision == 'bf16-mixed'),
         ):
             rollout = agent.imagine(imagination_env)
-        loss, metrics = agent.loss(rollout, trainer_cfg)
+            actor_loss, critic_loss, metrics = agent.loss(rollout, trainer_cfg)
 
-        optimizer.zero_grad()
-        loss.backward()
+        actor_optimizer.zero_grad()
+        actor_loss.backward()
 
         clip_val = trainer_cfg.gradient_clip_val
         if clip_val is not None and clip_val > 0:
-            torch.nn.utils.clip_grad_norm_(agent.parameters(), clip_val)
-        
-        optimizer.step()
+            actor_parameters = (
+                list(agent.model.actor_adapter.parameters())
+                + list(agent.model.actor_linear.parameters())
+            )
+            actor_grad_norm = torch.nn.utils.clip_grad_norm_(actor_parameters, clip_val)
+            metrics["actor_grad_norm"] = actor_grad_norm.detach()
+        actor_optimizer.step()
+
+        critic_optimizer.zero_grad()
+        critic_loss.backward()
+        if clip_val is not None and clip_val > 0:
+            critic_parameters = (
+                list(agent.model.critic_adapter.parameters())
+                + list(agent.model.critic_linear.parameters())
+            )
+            critic_grad_norm = torch.nn.utils.clip_grad_norm_(critic_parameters, clip_val)
+            metrics["critic_grad_norm"] = critic_grad_norm.detach()
+        critic_optimizer.step()
         agent.update_critic_target(trainer_cfg.target_decay)
-        agent.clear()
+
+        # agent.clear()
 
         if track_metrics:
             detached_metrics = {
@@ -236,6 +259,9 @@ def eval_agent(
         device,
         seed,
         precision,
+        temperature,
+        epsilon,
+        noop_max,
 ):
     """
     """
@@ -246,7 +272,8 @@ def eval_agent(
     reward_history = []
     length_history = []
 
-    eval_env = hydra.utils.instantiate(env_cfg)
+    rng = np.random.default_rng(seed)
+    eval_env = hydra.utils.instantiate(env_cfg, noop_max=noop_max)
 
     with torch.random.fork_rng():
         torch.manual_seed(seed)
@@ -270,10 +297,14 @@ def eval_agent(
                 ):
                     emb = world_model.encode(obs)
                     emb = emb.squeeze(1)
-                    action = agent.act(
-                        emb,
-                        deterministic=False,
-                    )
+                    if rng.random() < epsilon:
+                        action = int(rng.integers(eval_env.num_actions))
+                    else:
+                        action = agent.act(
+                            emb,
+                            deterministic=False,
+                            temperature=temperature,
+                        )
 
                 obs, reward, terminated, truncated, _ = eval_env.step(int(action))
 
@@ -292,7 +323,13 @@ def eval_agent(
     eval_env.close()
     result = {
         "mean_reward": np.mean(reward_history),
-        "mean_length": np.mean(length_history)
+        "reward_std": np.std(reward_history),
+        "reward_min": np.min(reward_history),
+        "reward_max": np.max(reward_history),
+        "mean_length": np.mean(length_history),
+        "length_std": np.std(length_history),
+        "length_min": np.min(length_history),
+        "length_max": np.max(length_history),
     }
     
     return result
@@ -367,9 +404,21 @@ def run(cfg):
         world_model.parameters(),
         cfg.trainer.optimizer,
     )
-    agent_optimizer = build_optimizer(
-        (parameter for parameter in agent.parameters() if parameter.requires_grad),
-        cfg.agent_trainer.optimizer,
+    actor_parameters = (
+        list(agent.model.actor_adapter.parameters())
+        + list(agent.model.actor_linear.parameters())
+    )
+    critic_parameters = (
+        list(agent.model.critic_adapter.parameters())
+        + list(agent.model.critic_linear.parameters())
+    )
+    agent_actor_optimizer = build_optimizer(
+        actor_parameters,
+        cfg.agent_trainer.actor_optimizer,
+    )
+    agent_critic_optimizer = build_optimizer(
+        critic_parameters,
+        cfg.agent_trainer.critic_optimizer,
     )
 
     # Tracking values
@@ -505,7 +554,8 @@ def run(cfg):
         # Training Agent
         agent_losses = train_agent(
             agent=agent,
-            optimizer=agent_optimizer,
+            actor_optimizer=agent_actor_optimizer,
+            critic_optimizer=agent_critic_optimizer,
             trainer_cfg=cfg.agent_trainer,
             imagination_env=imagination_env,
             track_metrics=should_log,
@@ -541,6 +591,9 @@ def run(cfg):
                 device=cfg.device,
                 seed=cfg.seed,
                 precision=cfg.trainer.precision,
+                temperature=cfg.sanity_eval.get("temperature", 0.5),
+                epsilon=cfg.sanity_eval.get("epsilon", 0.0),
+                noop_max=cfg.sanity_eval.get("noop_max", 1),
             )
             log_wandb(
                 wandb_run,

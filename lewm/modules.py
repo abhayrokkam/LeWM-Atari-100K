@@ -225,6 +225,8 @@ class TransitionHead(nn.Module):
             act_fn(),
             nn.Linear(hidden_dim, output_dim),
         )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, emb):
         return self.net(emb)

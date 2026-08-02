@@ -19,10 +19,17 @@ def build_optimizer(parameters, optimizer_cfg):
     if optim_type not in optimizers:
         raise KeyError(f"Unknown optimizer '{optim_type}'. Expected one of {sorted(optimizers)}")
 
+    kwargs = {
+        "lr": lr,
+        "weight_decay": weight_decay,
+    }
+    if optim_type in {"adam", "adamw"}:
+        kwargs["betas"] = tuple(getattr(optimizer_cfg, "betas", (0.9, 0.999)))
+        kwargs["eps"] = float(getattr(optimizer_cfg, "eps", 1e-8))
+
     return optimizers[optim_type](
         parameters,
-        lr=lr,
-        weight_decay=weight_decay,
+        **kwargs,
     )
 
 def try_wandb_init(cfg):

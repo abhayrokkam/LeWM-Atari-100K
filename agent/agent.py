@@ -5,20 +5,6 @@ import torch.nn as nn
 from torch.distributions import Categorical
 import torch.nn.functional as F
 
-def init_lstm(model: nn.Module) -> None:
-    for name, p in model.named_parameters():
-        if "weight_ih" in name:
-            nn.init.xavier_uniform_(p.data)
-        elif "weight_hh" in name:
-            nn.init.orthogonal_(p.data)
-        elif "bias_ih" in name:
-            p.data.fill_(0)
-            # Set forget-gate bias to 1
-            n = p.size(0)
-            p.data[(n // 4) : (n // 2)].fill_(1)
-        elif "bias_hh" in name:
-            p.data.fill_(0)
-
 def symlog(x):
     return x.sign() * torch.log1p(x.abs())
 
@@ -38,6 +24,34 @@ def two_hot(x, bins):
         + F.one_hot(upper, bins.numel()) * upper_weight.unsqueeze(-1)
     )
 
+class ReturnNorm(nn.Module):
+    """SGF percentile-based return normalization."""
+
+    def __init__(self, decay=0.99, device=None):
+        super().__init__()
+        self.register_buffer("quantiles", torch.tensor([0.05, 0.95], device=device))
+        self.register_buffer("decay", torch.tensor(decay, device=device))
+        self.register_buffer("low", torch.zeros(1, device=device))
+        self.register_buffer("high", torch.zeros(1, device=device))
+        self.register_buffer("scale", torch.ones(1, device=device))
+
+    @torch.no_grad()
+    def update(self, returns):
+        returns = returns.float()
+        return_low, return_high = torch.quantile(
+            returns.flatten(),
+            self.quantiles,
+        )
+        self.low.copy_(self.decay * self.low + (1 - self.decay) * return_low)
+        self.high.copy_(self.decay * self.high + (1 - self.decay) * return_high)
+        self.scale.copy_(torch.maximum(
+            torch.ones_like(self.scale),
+            self.high - self.low,
+        ))
+
+    def forward(self, returns):
+        return (returns - self.low) / self.scale
+
 @torch.no_grad()
 def compute_lambda_returns(
     rew,
@@ -48,8 +62,6 @@ def compute_lambda_returns(
     lambda_,
 ):
     assert rew.ndim == 2 and rew.size() == end.size() == trunc.size() == val_bootstrap.size()
-
-    rew = rew.sign()  # clip reward
 
     end = end.float()
     trunc = trunc.float()
@@ -93,16 +105,9 @@ class ActorCritic(nn.Module):
         self.hidden_dim = hidden_dim
         self.register_buffer("value_bins", torch.linspace(-20, 20, 255))
 
-        self.lstm_adapter = nn.Sequential(
-            nn.Linear(input_dim, input_dim),
-            nn.LayerNorm(input_dim),
-            nn.SiLU(),
-            nn.Linear(input_dim, input_dim),
-            nn.LayerNorm(input_dim),
-            nn.SiLU(),
-        )
+        self.lstm_adapter = nn.Identity()
         self.actor_adapter = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
+            nn.Linear(input_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim),
@@ -110,7 +115,7 @@ class ActorCritic(nn.Module):
             nn.SiLU(),
         )
         self.critic_adapter = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
+            nn.Linear(input_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim),
@@ -118,7 +123,7 @@ class ActorCritic(nn.Module):
             nn.SiLU(),
         )
 
-        self.lstm = nn.LSTMCell(input_dim, hidden_dim)
+        self.lstm = nn.Identity()
         self.critic_linear = nn.Linear(hidden_dim, self.value_bins.numel())
         self.actor_linear = nn.Linear(hidden_dim, num_actions)
 
@@ -126,44 +131,31 @@ class ActorCritic(nn.Module):
         self.actor_linear.bias.data.fill_(0)
         self.critic_linear.weight.data.fill_(0)
         self.critic_linear.bias.data.fill_(0)
-        init_lstm(self.lstm)
-
-        self.hx = None
-        self.cx = None
 
     @property
     def device(self) -> torch.device:
-        return self.lstm.weight_hh.device
+        return self.actor_linear.weight.device
 
     def decode_value(self, val_logit):
         val_logit = val_logit.float()
-        value = (val_logit.softmax(dim=-1) * self.value_bins).sum(dim=-1)
-        return symexp(value)
+        return (val_logit.softmax(dim=-1) * symexp(self.value_bins)).sum(dim=-1)
 
     @torch.no_grad()
     def burn_in(self, context):                 # (b, t, z)
-        assert self.hx is not None
-        assert self.cx is not None
-        assert context.ndim == 3
-
-        context = context.to(self.device)
-        for t in range(context.size(1)):
-            context_t = self.lstm_adapter(context[:, t])
-            self.hx, self.cx = self.lstm(context_t, (self.hx, self.cx))
+        # LSTM burn-in is disabled
+        return None
 
     def predict_act_value(self, obs):            # (b, z)
-        assert self.hx is not None
-        assert self.cx is not None
-        assert obs.ndim == 1 or obs.ndim == 2
+        assert obs.ndim in (1, 2, 3)
 
         obs = obs.to(self.device)
 
         obs = self.lstm_adapter(obs)
-        self.hx, self.cx = self.lstm(obs, (self.hx, self.cx))
-        act_logit = self.actor_linear(self.actor_adapter(self.hx))
-        val_logit = self.critic_linear(self.critic_adapter(self.hx))
+        features = self.lstm(obs)
+        act_logit = self.actor_linear(self.actor_adapter(features))
+        val_logit = self.critic_linear(self.critic_adapter(features))
 
-        return act_logit, val_logit, (self.hx, self.cx)
+        return act_logit, val_logit, features
 
 class Agent(nn.Module):
     """
@@ -195,6 +187,7 @@ class Agent(nn.Module):
             copy.deepcopy(self.model.critic_adapter),
             copy.deepcopy(self.model.critic_linear),
         ).requires_grad_(False).eval()
+        self.return_norm = ReturnNorm(device=self.device)
 
     @torch.no_grad()
     def update_critic_target(self, decay):
@@ -222,31 +215,21 @@ class Agent(nn.Module):
                     target_parameter.sub_(difference)
 
     def set_memory(self, hx_cx):
-        """
-        """
-        self.model.hx = hx_cx[0]
-        self.model.cx = hx_cx[1]
+        return None
 
     def reset(self, n):
-        """
-        """
-        self.model.hx = torch.zeros(n, self.hidden_dim, device=self.device)
-        self.model.cx = torch.zeros(n, self.hidden_dim, device=self.device)
-        return (self.model.hx, self.model.cx)
+        return None
 
     def clear(self):
-        self.model.hx = None
-        self.model.cx = None
+        return None
 
     @torch.no_grad()
     def burn_in(self, context):
-        """
-        """
-        self.model.burn_in(context)
-        return (self.model.hx, self.model.cx)
+        # LSTM burn-in is disabled
+        return None
     
     @torch.no_grad()
-    def act(self, obs, deterministic):
+    def act(self, obs, deterministic, temperature=1.0):
         """
         """
         if obs.ndim == 1:
@@ -256,10 +239,11 @@ class Agent(nn.Module):
         if deterministic:
             action = torch.argmax(act_logit, dim=-1)
         else:
-            action = Categorical(logits=act_logit.float()).sample()
+            action = Categorical(logits=act_logit.float() / temperature).sample()
         
         return int(action.item())
 
+    @torch.no_grad()
     def imagine(self, imagination_env):
         """
         Collects one imagined rollout.
@@ -274,17 +258,17 @@ class Agent(nn.Module):
         context = context.to(self.device)
         obs = context[:, -1]                                            # (b, z)
 
-        self.reset(self.num_envs)
+        # LSTM reset and burn-in are disabled
+        
+        # self.reset(self.num_envs)
+        # burn_in_context = context[:, -self.burn_in_len - 1 : -1]
+        # _ = self.burn_in(burn_in_context)
 
-        burn_in_context = context[:, -self.burn_in_len - 1 : -1]            # (b, t, z)
-        _ = self.burn_in(burn_in_context)
-
+        all_obs = []
         all_actions = []
         all_rewards = []
         all_truncated = []
         all_terminated = []
-        all_act_logits = []
-        all_val_logits = []
         all_target_val_logits = []
         all_val_bootstraps = []
         all_masks = []
@@ -293,20 +277,18 @@ class Agent(nn.Module):
         alive = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
 
         for step in range(self.rollout_steps):
-            act_logit, val_logit, _ = self.model.predict_act_value(obs)
+            act_logit, val_logit, features = self.model.predict_act_value(obs)
             val = self.model.decode_value(val_logit)
-            with torch.no_grad():
-                target_val_logit = self.critic_target(self.model.hx.detach())
+            target_val_logit = self.critic_target(features)
 
             if step > 0:
                 all_val_bootstraps[-1] = val.detach().clone()
 
             action = Categorical(logits=act_logit.float()).sample()
 
-            with torch.no_grad():
-                obs, rew, terminated, truncated, info = imagination_env.step(action)
+            next_obs, rew, terminated, truncated, info = imagination_env.step(action)
 
-            obs = obs.to(self.device)
+            next_obs = next_obs.to(self.device)
             rew = rew.to(self.device)
             terminated = terminated.to(self.device).bool()
             truncated = truncated.to(self.device).bool()
@@ -315,31 +297,27 @@ class Agent(nn.Module):
             dead = torch.logical_or(terminated, truncated)
             alive = torch.logical_and(alive, torch.logical_not(dead))
 
+            all_obs.append(obs)
             all_actions.append(action)
             all_rewards.append(rew)
             all_truncated.append(truncated)
             all_terminated.append(terminated)
-            all_act_logits.append(act_logit)
-            all_val_logits.append(val_logit)
             all_target_val_logits.append(target_val_logit)
             all_val_bootstraps.append(None)
             all_masks.append(mask)
+            obs = next_obs
 
-        with torch.no_grad():
-            hx, cx = self.model.hx, self.model.cx
-            _, val_bootstrap_logit, _ = self.model.predict_act_value(obs)
-            val_bootstrap = self.model.decode_value(val_bootstrap_logit)
-            self.model.hx, self.model.cx = hx, cx
+        _, val_bootstrap_logit, _ = self.model.predict_act_value(obs)
+        val_bootstrap = self.model.decode_value(val_bootstrap_logit)
 
         all_val_bootstraps[-1] = val_bootstrap.detach().clone()
 
         return {
+            "obs": torch.stack(all_obs, dim=1),
             "actions": torch.stack(all_actions, dim=1),
             "rewards": torch.stack(all_rewards, dim=1),
             "truncated": torch.stack(all_truncated, dim=1),
             "terminated": torch.stack(all_terminated, dim=1),
-            "act_logits": torch.stack(all_act_logits, dim=1),
-            "val_logits": torch.stack(all_val_logits, dim=1),
             "target_val_logits": torch.stack(all_target_val_logits, dim=1),
             "val_bootstraps": torch.stack(all_val_bootstraps, dim=1),
             "mask": torch.stack(all_masks, dim=1),
@@ -357,8 +335,9 @@ class Agent(nn.Module):
         rewards = rollout["rewards"]
         truncated = rollout["truncated"]
         terminated = rollout["terminated"]
-        act_logits = rollout["act_logits"].float()
-        val_logits = rollout["val_logits"].float()
+        act_logits, val_logits, _ = self.model.predict_act_value(rollout["obs"])
+        act_logits = act_logits.float()
+        val_logits = val_logits.float()
         vals = self.model.decode_value(val_logits)
         target_vals = self.model.decode_value(rollout["target_val_logits"].float())
         val_bootstraps = rollout["val_bootstraps"].float()
@@ -375,7 +354,8 @@ class Agent(nn.Module):
             lambda_,
         )
 
-        advantage = lambda_returns - vals
+        self.return_norm.update(lambda_returns)
+        advantage = self.return_norm(lambda_returns) - self.return_norm(vals)
 
         valid_count = mask.sum().clamp_min(1.0)
         imagination_reward_mean = (rewards * mask).sum() / valid_count
@@ -396,7 +376,9 @@ class Agent(nn.Module):
         entropy = (entropy * mask).sum() / valid_count
         loss_entropy = -cfg.weight_entropy_loss * entropy
 
-        loss_total = loss_actions + loss_values + loss_entropy
+        loss_actor = loss_actions + loss_entropy
+        loss_critic = loss_values
+        loss_total = loss_actor + loss_critic
 
         metrics = {
             "loss_total": loss_total.detach(),
@@ -408,4 +390,4 @@ class Agent(nn.Module):
             "valid_steps": valid_count.detach(),
         }
 
-        return loss_total, metrics
+        return loss_actor, loss_critic, metrics

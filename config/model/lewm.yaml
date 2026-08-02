@@ -37,13 +37,13 @@ action_encoder:
 
 reward_head:
   _target_: lewm.modules.TransitionHead
-  input_dim: ${embed_dim}
-  output_dim: 3
+  input_dim: ${eval:${embed_dim} * 3}
+  output_dim: 255
   hidden_dim: ${embed_dim}
 
 done_head:
   _target_: lewm.modules.TransitionHead
-  input_dim: ${embed_dim}
+  input_dim: ${eval:${embed_dim} * 3}
   output_dim: 2
   hidden_dim: ${embed_dim}
 
