@@ -38,7 +38,7 @@ ATARI_100K_GAMES = {
     "up_n_down": "UpNDown",
 }
 
-class AtariEnv:
+class AtariEnv(gym.Env):
     """
     """
     def __init__(
@@ -54,6 +54,8 @@ class AtariEnv:
             full_action_space=False,
             render_mode=None
     ):
+        super().__init__()
+        self.render_mode = render_mode
         if game not in ATARI_100K_GAMES:
             raise ValueError(f"Unknown Atari-100K game '{game}'. Expected one of {sorted(ATARI_100K_GAMES)}")
 
@@ -103,11 +105,11 @@ class AtariEnv:
         batch = self.preprocessor(batch)
         return batch['obs'].cpu().numpy()
 
-    def reset(self, seed = None):
+    def reset(self, seed=None, options=None):
         """
         Returns observation, info
         """
-        obs, info = self.env.reset(seed=seed)
+        obs, info = self.env.reset(seed=seed, options=options)
         self.episode_return = 0.0
         self.episode_length = 0
         

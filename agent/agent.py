@@ -167,7 +167,7 @@ class Agent(nn.Module):
         num_envs,
         num_actions,
         rollout_steps,
-        burn_in_len,
+        # burn_in_len,
         device,
     ):
         super().__init__()
@@ -175,7 +175,7 @@ class Agent(nn.Module):
         self.hidden_dim = hidden_dim
         self.num_envs = num_envs
         self.rollout_steps = rollout_steps
-        self.burn_in_len = burn_in_len
+        # self.burn_in_len = burn_in_len
 
         self.device = torch.device(device)
         self.model = ActorCritic(

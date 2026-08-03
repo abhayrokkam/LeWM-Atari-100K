@@ -15,7 +15,7 @@ device: cuda
 
 img_size: 96
 embed_dim: 512
-history_size: 5
+history_size: 3
 
 # -----------------------------------------------------------------------------
 # Loss weighting
@@ -24,7 +24,7 @@ loss_weights:
   pred_loss: 1.0
   sigreg_loss: 0.09
   rew_loss: 1.0
-  don_loss: 0.1
+  don_loss: 1.0
 
 # -----------------------------------------------------------------------------
 # Imagination
@@ -50,6 +50,7 @@ trainer:
 sanity_eval:
   every_x_epoch: 2500
   episodes: 20
+  parallel_envs: 20
   per_episode_limit: 10000
   temperature: 0.5
   epsilon: 0.0

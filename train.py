@@ -1,7 +1,9 @@
+from functools import partial
 from pathlib import Path
 import hydra
 from omegaconf import OmegaConf
 
+import gymnasium as gym
 import random
 import numpy as np
 import torch
@@ -252,6 +254,7 @@ def train_agent(
 
 def eval_agent(
         episodes,
+        parallel_envs,
         per_episode_limit,
         agent,
         world_model,
@@ -269,58 +272,94 @@ def eval_agent(
     agent.eval()
     device_type = torch.device(device).type
 
-    reward_history = []
-    length_history = []
+    reward_history = np.zeros(episodes, dtype=np.float64)
+    length_history = np.zeros(episodes, dtype=np.int64)
 
     rng = np.random.default_rng(seed)
-    eval_env = hydra.utils.instantiate(env_cfg, noop_max=noop_max)
+    num_envs = min(episodes, parallel_envs)
+    env_fns = [
+        partial(hydra.utils.instantiate, env_cfg, noop_max=noop_max)
+        for _ in range(num_envs)
+    ]
+    eval_env = gym.vector.AsyncVectorEnv(
+        env_fns,
+        context="spawn",
+        autoreset_mode=gym.vector.AutoresetMode.DISABLED,
+    )
 
-    with torch.random.fork_rng():
-        torch.manual_seed(seed)
+    episode_ids = np.arange(num_envs)
+    next_episode_idx = num_envs
+    episode_returns = np.zeros(num_envs, dtype=np.float64)
+    episode_lengths = np.zeros(num_envs, dtype=np.int64)
 
-        for episode_idx in range(episodes):
-            _ = agent.reset(1)
-            obs, _ = eval_env.reset(seed=seed + episode_idx)
+    try:
+        with torch.random.fork_rng():
+            torch.manual_seed(seed)
+            # _ = agent.reset(num_envs)
+            obs, _ = eval_env.reset(
+                seed=[int(seed + episode_idx) for episode_idx in episode_ids]
+            )
 
-            done = False
-            total_return  = 0.0
-            length = 0
-
-            while not done:
-                obs = torch.from_numpy(obs).unsqueeze(0).unsqueeze(0).to(device)
-                obs = normalize_obs(obs)
+            while np.any(episode_ids >= 0):
+                obs_tensor = torch.from_numpy(obs).unsqueeze(1).to(device)
+                obs_tensor = normalize_obs(obs_tensor)
 
                 with torch.no_grad(), torch.autocast(
                     device_type=device_type,
                     dtype=torch.bfloat16,
                     enabled=(precision == 'bf16-mixed'),
                 ):
-                    emb = world_model.encode(obs)
-                    emb = emb.squeeze(1)
-                    if rng.random() < epsilon:
-                        action = int(rng.integers(eval_env.num_actions))
+                    emb = world_model.encode(obs_tensor).squeeze(1)
+                    action_logits, _, _ = agent.model.predict_act_value(emb)
+                    actions = torch.distributions.Categorical(
+                        logits=action_logits.float() / temperature,
+                    ).sample().cpu().numpy()
+
+                random_actions = rng.random(num_envs) < epsilon
+                actions[random_actions] = rng.integers(
+                    eval_env.single_action_space.n,
+                    size=random_actions.sum(),
+                )
+
+                obs, rewards, terminated, truncated, _ = eval_env.step(actions)
+
+                active = episode_ids >= 0
+                episode_returns[active] += rewards[active]
+                episode_lengths[active] += 1
+                completed = active & (
+                    terminated
+                    | truncated
+                    | (episode_lengths >= per_episode_limit)
+                )
+
+                reset_seeds = [None] * num_envs
+                for env_idx in np.flatnonzero(completed):
+                    episode_idx = episode_ids[env_idx]
+                    reward_history[episode_idx] = episode_returns[env_idx]
+                    length_history[episode_idx] = episode_lengths[env_idx]
+                    episode_returns[env_idx] = 0.0
+                    episode_lengths[env_idx] = 0
+
+                    if next_episode_idx < episodes:
+                        episode_ids[env_idx] = next_episode_idx
+                        reset_seeds[env_idx] = seed + next_episode_idx
+                        next_episode_idx += 1
                     else:
-                        action = agent.act(
-                            emb,
-                            deterministic=False,
-                            temperature=temperature,
-                        )
+                        episode_ids[env_idx] = -1
 
-                obs, reward, terminated, truncated, _ = eval_env.step(int(action))
+                if not np.any(episode_ids >= 0):
+                    break
 
-                done = terminated or truncated
+                reset_mask = terminated | truncated | completed
+                if np.any(reset_mask):
+                    obs, _ = eval_env.reset(
+                        seed=reset_seeds,
+                        options={"reset_mask": reset_mask.astype(np.bool_)},
+                    )
+    finally:
+        # agent.clear()
+        eval_env.close()
 
-                total_return += reward
-                length += 1
-
-                if length >= per_episode_limit:
-                    done = True
-
-            reward_history.append(total_return)
-            length_history.append(length)
-
-    agent.clear()
-    eval_env.close()
     result = {
         "mean_reward": np.mean(reward_history),
         "reward_std": np.std(reward_history),
@@ -584,6 +623,7 @@ def run(cfg):
         if((epoch_idx + 1) % cfg.sanity_eval.every_x_epoch == 0):
             sanity_eval = eval_agent(
                 episodes=cfg.sanity_eval.episodes,
+                parallel_envs=cfg.sanity_eval.parallel_envs,
                 per_episode_limit=cfg.sanity_eval.per_episode_limit,
                 agent=agent,
                 world_model=world_model,
