@@ -97,6 +97,7 @@ agent_trainer:
 # -----------------------------------------------------------------------------
 eval:
   episodes: 100
+  parallel_envs: 20
   deterministic: true
   per_episode_limit: 27_000
   output_path: ./eval/${game}.json
