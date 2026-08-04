@@ -6,15 +6,27 @@ from torch import nn
 from .modules import SIGReg
 
 def detach_clone(v):
+    """Detach and clone tensors while leaving other values unchanged."""
     return v.detach().clone() if torch.is_tensor(v) else v
 
 def symlog(x):
+    """Apply the signed logarithm transform to a tensor."""
     return x.sign() * torch.log1p(x.abs())
 
 def symexp(x):
+    """Apply the inverse signed logarithm transform to a tensor."""
     return x.sign() * torch.expm1(x.abs())
 
 def two_hot(x, bins):
+    """Encode values by linearly interpolating between adjacent bins.
+
+    Args:
+        x: Values to encode.
+        bins: Ordered bin centers spanning the supported value range.
+
+    Returns:
+        A tensor containing a two-hot distribution for each input value.
+    """
     x = x.clamp(bins[0], bins[-1])
     position = (x - bins[0]) / (bins[-1] - bins[0]) * (bins.numel() - 1)
     lower = position.floor().long()
@@ -28,8 +40,8 @@ def two_hot(x, bins):
     )
 
 class LeWM(nn.Module):
-    """
-    """
+    """Latent world model for Atari observation sequences."""
+
     def __init__(
         self,
         encoder,
@@ -40,6 +52,17 @@ class LeWM(nn.Module):
         projector=None,
         pred_proj=None,
     ):
+        """Initialize world-model encoders, predictors, and transition heads.
+
+        Args:
+            encoder: Image encoder that produces latent frame embeddings.
+            predictor: Autoregressive latent-state predictor.
+            action_encoder: Encoder for discrete actions.
+            reward_head: Module that predicts reward-distribution logits.
+            done_head: Module that predicts termination logits.
+            projector: Optional projection applied to image embeddings.
+            pred_proj: Optional projection applied to predicted embeddings.
+        """
         super().__init__()
 
         self.encoder = encoder
@@ -57,9 +80,13 @@ class LeWM(nn.Module):
         self.register_buffer("reward_bins_linear", symexp(reward_bins))
 
     def encode(self, pixels):
-        """
-        Input: Preprocessed Atari frames
-        Output: Encoded frames
+        """Encode preprocessed Atari frames into latent sequences.
+
+        Args:
+            pixels: Frame tensor with batch, time, channel, height, and width axes.
+
+        Returns:
+            Encoded frame embeddings with batch and time axes restored.
         """
         b = pixels.size(0)
         flattened = rearrange(pixels, "b t c h w -> (b t) c h w")                       # (b, t, c, h, w) -> (bt, c, h, w)
@@ -69,49 +96,65 @@ class LeWM(nn.Module):
         return rearrange(emb, "(b t) d -> b t d", b=b)                                  # (bt, z) -> (b, t, z)
 
     def encode_action(self, actions):
-        """
-        Input: Atari actions (int)
-        Output: Encoded action embeddings
-        """
+        """Encode integer Atari actions as embedding sequences."""
         return self.action_encoder(actions)                                             # (b, t) -> (b, t, z)
 
     def predict(self, emb, act_emb):
-        """
-        Input: Pixel embeddings, Action embeddings (should match history size)
-        Output: Predicted embeddings
+        """Predict latent embeddings from state and action histories.
+
+        Args:
+            emb: Latent state history.
+            act_emb: Action embeddings aligned with the latent history.
+
+        Returns:
+            Predicted latent embeddings.
         """
         preds = self.predictor(emb, act_emb)                                            # (b, t, z), (b, t, z) -> (b, t, z)
         preds = self.pred_proj(rearrange(preds, "b t d -> (b t) d"))                    # (b, t, z) -> (bt, z) -> (bt, z)
         return rearrange(preds, "(b t) d -> b t d", b=emb.size(0))                      # (bt, z) -> (b, t, z)
 
     def predict_reward(self, emb, act_emb, next_emb):
-        """
-        Input: Current latent, encoded action, next latent
-        Output: Predicted reward distribution logits
+        """Predict reward-distribution logits for latent transitions.
+
+        Args:
+            emb: Current latent states.
+            act_emb: Encoded actions for the transitions.
+            next_emb: Next latent states.
+
+        Returns:
+            Reward-distribution logits for each transition.
         """
         transition = torch.cat([emb, act_emb, next_emb], dim=-1)
         return self.reward_head(transition)                                             # (b, t, 3z) -> (b, t, 255)
 
     def decode_reward(self, reward_logits):
+        """Decode categorical reward logits into scalar rewards."""
         reward_probs = reward_logits.float().softmax(dim=-1)
         return (reward_probs * self.reward_bins_linear).sum(dim=-1)
 
     def predict_done(self, emb, act_emb, next_emb):
-        """
-        Input: Current latent, encoded action, next latent
-        Output: Predicted termination class logits
+        """Predict termination logits for latent transitions.
+
+        Args:
+            emb: Current latent states.
+            act_emb: Encoded actions for the transitions.
+            next_emb: Next latent states.
+
+        Returns:
+            Binary termination logits for each transition.
         """
         transition = torch.cat([emb, act_emb, next_emb], dim=-1)
         return self.done_head(transition)                                               # (b, t, 3z) -> (b, t, 2)
 
-    ##################
-    ## Interactions ##
-    ##################
-
     def transition(self, emb, act_emb):
-        """
-        Input: Latent, Encoded action (in accordance with history_size)
-        Output: Predicted latent, reward, done flag
+        """Predict the next latent state, reward logits, and termination logits.
+
+        Args:
+            emb: Latent-state history.
+            act_emb: Encoded action history aligned with ``emb``.
+
+        Returns:
+            A tuple of next-state embeddings, reward logits, and termination logits.
         """
         nxt_emb = self.predict(emb, act_emb)[:, -1, :].unsqueeze(1)                     # (b, t, z), (b, t, z) -> (b, z) -> (b, 1, z)
         
@@ -129,9 +172,15 @@ class LeWM(nn.Module):
         return nxt_emb, nxt_rew, nxt_don
     
     def predicted_sequence(self, emb, act_emb, history_size: int = 3):
-        """
-        Input: List of latents, actions embeddings
-        Output: Predicted latents
+        """Predict latent states using bounded autoregressive histories.
+
+        Args:
+            emb: Sequence of latent state embeddings.
+            act_emb: Sequence of aligned action embeddings.
+            history_size: Maximum number of prior steps used for prediction.
+
+        Returns:
+            Predicted latent sequence.
         """
         b, t, _ = emb.shape
         pred_emb = []
@@ -198,12 +247,18 @@ class LeWM(nn.Module):
             loss_weights,
             history_size = 3,
     ):
-        """
-        Input: Preprocessed observations, actions,
-                rewards, dones, loss_weights: dict
-        Output: Dictionary containing all loss terms
+        """Compute all world-model training losses.
 
-        need to send rewards and dones as tensors of shape (b, t)
+        Args:
+            observations: Batch of preprocessed observation sequences.
+            actions: Batch of discrete action sequences.
+            rewards: Reward tensor with batch and time dimensions.
+            dones: Termination tensor with batch and time dimensions.
+            loss_weights: Mapping of loss names to scalar weights.
+            history_size: Maximum latent history used for prediction.
+
+        Returns:
+            A dictionary containing each loss term and their weighted total.
         """
         emb = self.encode(observations)
         act_emb = self.encode_action(actions)

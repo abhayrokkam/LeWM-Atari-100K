@@ -4,13 +4,19 @@ import torch.nn.functional as F
 from einops import rearrange
 
 def modulate(x, shift, scale):
-    """AdaLN-zero modulation"""
+    """Apply AdaLN-zero shift and scale modulation."""
     return x * (1 + scale) + shift
 
 class SIGReg(torch.nn.Module):
     """Sketch Isotropic Gaussian Regularizer (single-GPU!)"""
 
     def __init__(self, knots=17, num_proj=1024):
+        """Initialize the projected normality statistic.
+
+        Args:
+            knots: Number of integration points used by the statistic.
+            num_proj: Number of random projections sampled per forward pass.
+        """
         super().__init__()
         self.num_proj = num_proj
         t = torch.linspace(0, 3, knots, dtype=torch.float32)
@@ -23,8 +29,13 @@ class SIGReg(torch.nn.Module):
         self.register_buffer("weights", weights * window)
 
     def forward(self, proj):
-        """
-        proj: (T, B, D)
+        """Compute the regularization statistic for projected embeddings.
+
+        Args:
+            proj: Embeddings with shape ``(time, batch, dimension)``.
+
+        Returns:
+            Mean regularization statistic across projections and time.
         """
         # sample random projections
         A = torch.randn(proj.size(-1), self.num_proj, device=proj.device)
@@ -39,6 +50,13 @@ class FeedForward(nn.Module):
     """FeedForward network used in Transformers"""
 
     def __init__(self, dim, hidden_dim, dropout=0.0):
+        """Initialize a Transformer feed-forward network.
+
+        Args:
+            dim: Input and output feature dimension.
+            hidden_dim: Hidden feature dimension.
+            dropout: Dropout probability.
+        """
         super().__init__()
         self.net = nn.Sequential(
             nn.LayerNorm(dim),
@@ -50,6 +68,7 @@ class FeedForward(nn.Module):
         )
 
     def forward(self, x):
+        """Apply the feed-forward network to input features."""
         return self.net(x)
 
 
@@ -57,6 +76,14 @@ class Attention(nn.Module):
     """Scaled dot-product attention with causal masking"""
 
     def __init__(self, dim, heads=8, dim_head=64, dropout=0.0):
+        """Initialize multi-head scaled dot-product attention.
+
+        Args:
+            dim: Input and output feature dimension.
+            heads: Number of attention heads.
+            dim_head: Feature dimension of each attention head.
+            dropout: Attention-output dropout probability.
+        """
         super().__init__()
         inner_dim = dim_head * heads
         project_out = not (heads == 1 and dim_head == dim)
@@ -73,8 +100,14 @@ class Attention(nn.Module):
         )
 
     def forward(self, x, causal=True):
-        """
-        x : (B, T, D)
+        """Apply scaled dot-product attention.
+
+        Args:
+            x: Input tensor with shape ``(batch, time, dimension)``.
+            causal: Whether to prevent attention to future positions.
+
+        Returns:
+            Attention output with the same shape as ``x``.
         """
         x = self.norm(x)
         drop = self.dropout if self.training else 0.0
@@ -89,6 +122,15 @@ class ConditionalBlock(nn.Module):
     """Transformer block with AdaLN-zero conditioning"""
 
     def __init__(self, dim, heads, dim_head, mlp_dim, dropout=0.0):
+        """Initialize a conditionally modulated Transformer block.
+
+        Args:
+            dim: Input and output feature dimension.
+            heads: Number of attention heads.
+            dim_head: Feature dimension of each attention head.
+            mlp_dim: Hidden dimension of the feed-forward network.
+            dropout: Dropout probability.
+        """
         super().__init__()
 
         self.attn = Attention(dim, heads=heads, dim_head=dim_head, dropout=dropout)
@@ -103,6 +145,15 @@ class ConditionalBlock(nn.Module):
         nn.init.constant_(self.adaLN_modulation[-1].bias, 0)
 
     def forward(self, x, c):
+        """Apply conditioned attention and feed-forward updates.
+
+        Args:
+            x: Input feature sequence.
+            c: Conditioning sequence used for AdaLN-zero modulation.
+
+        Returns:
+            The conditionally transformed feature sequence.
+        """
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.adaLN_modulation(c).chunk(6, dim=-1)
         )
@@ -115,6 +166,15 @@ class Block(nn.Module):
     """Standard Transformer block"""
 
     def __init__(self, dim, heads, dim_head, mlp_dim, dropout=0.0):
+        """Initialize a standard Transformer block.
+
+        Args:
+            dim: Input and output feature dimension.
+            heads: Number of attention heads.
+            dim_head: Feature dimension of each attention head.
+            mlp_dim: Hidden dimension of the feed-forward network.
+            dropout: Dropout probability.
+        """
         super().__init__()
 
         self.attn = Attention(dim, heads=heads, dim_head=dim_head, dropout=dropout)
@@ -123,6 +183,7 @@ class Block(nn.Module):
         self.norm2 = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
 
     def forward(self, x):
+        """Apply residual attention and feed-forward updates."""
         x = x + self.attn(self.norm1(x))
         x = x + self.mlp(self.norm2(x))
         return x
@@ -143,6 +204,19 @@ class Transformer(nn.Module):
         dropout=0.0,
         block_class=Block,
     ):
+        """Initialize a stack of Transformer blocks.
+
+        Args:
+            input_dim: Input feature dimension.
+            hidden_dim: Internal Transformer feature dimension.
+            output_dim: Output feature dimension.
+            depth: Number of Transformer blocks.
+            heads: Number of attention heads per block.
+            dim_head: Feature dimension of each attention head.
+            mlp_dim: Hidden dimension of each feed-forward network.
+            dropout: Dropout probability.
+            block_class: Transformer block implementation to instantiate.
+        """
         super().__init__()
         self.norm = nn.LayerNorm(hidden_dim)
         self.layers = nn.ModuleList([])
@@ -171,6 +245,15 @@ class Transformer(nn.Module):
             )
 
     def forward(self, x, c=None):
+        """Transform input features with optional conditioning.
+
+        Args:
+            x: Input feature sequence.
+            c: Optional conditioning sequence.
+
+        Returns:
+            The transformed output sequence.
+        """
 
         if hasattr(self, "input_proj"):
             x = self.input_proj(x)
@@ -186,26 +269,28 @@ class Transformer(nn.Module):
             x = self.output_proj(x)
         return x
 
-# Changed from original implmentation
-    # Actions
-    # Continous -> Discrete
 class Embedder(nn.Module):
+    """Embed discrete actions into continuous feature vectors."""
+
     def __init__(
         self,
         num_actions,
         emb_dim=192
     ):
+        """Initialize a discrete action embedding table.
+
+        Args:
+            num_actions: Number of discrete actions.
+            emb_dim: Dimension of each action embedding.
+        """
         super().__init__()
         self.embed = nn.Embedding(num_actions, emb_dim)
 
     def forward(self, x):
-        """
-        x: (B, T)
-        """
+        """Embed a batch of discrete action indices."""
         return self.embed(x)
 
 
-# Addition
 class TransitionHead(nn.Module):
     """Predict scalar transition quantities from state/action embeddings"""
 
@@ -217,6 +302,15 @@ class TransitionHead(nn.Module):
         norm_fn=nn.LayerNorm,
         act_fn=nn.GELU,
     ):
+        """Initialize a transition prediction head.
+
+        Args:
+            input_dim: Input feature dimension.
+            hidden_dim: Hidden feature dimension.
+            output_dim: Output feature dimension.
+            norm_fn: Optional normalization module constructor.
+            act_fn: Activation module constructor.
+        """
         super().__init__()
         norm = norm_fn(hidden_dim) if norm_fn is not None else nn.Identity()
         self.net = nn.Sequential(
@@ -229,7 +323,9 @@ class TransitionHead(nn.Module):
         nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, emb):
+        """Predict transition outputs from embeddings."""
         return self.net(emb)
+
 
 class MLP(nn.Module):
     """Simple MLP with optional normalization and activation"""
@@ -242,6 +338,15 @@ class MLP(nn.Module):
         norm_fn=nn.LayerNorm,
         act_fn=nn.GELU,
     ):
+        """Initialize the multilayer perceptron.
+
+        Args:
+            input_dim: Input feature dimension.
+            hidden_dim: Hidden feature dimension.
+            output_dim: Optional output feature dimension.
+            norm_fn: Optional normalization module constructor.
+            act_fn: Activation module constructor.
+        """
         super().__init__()
         norm_fn = norm_fn(hidden_dim) if norm_fn is not None else nn.Identity()
         self.net = nn.Sequential(
@@ -252,9 +357,7 @@ class MLP(nn.Module):
         )
 
     def forward(self, x):
-        """
-        x: (B*T, D)
-        """
+        """Apply the multilayer perceptron to input features."""
         return self.net(x)
 
 
@@ -275,6 +378,20 @@ class ARPredictor(nn.Module):
         dropout=0.0,
         emb_dropout=0.0,
     ):
+        """Initialize the autoregressive embedding predictor.
+
+        Args:
+            num_frames: Maximum supported sequence length.
+            depth: Number of conditional Transformer blocks.
+            heads: Number of attention heads per block.
+            mlp_dim: Hidden dimension of each feed-forward network.
+            input_dim: Input embedding dimension.
+            hidden_dim: Internal Transformer feature dimension.
+            output_dim: Optional output embedding dimension.
+            dim_head: Feature dimension of each attention head.
+            dropout: Transformer dropout probability.
+            emb_dropout: Input embedding dropout probability.
+        """
         super().__init__()
         self.pos_embedding = nn.Parameter(torch.randn(1, num_frames, input_dim))
         self.dropout = nn.Dropout(emb_dropout)
@@ -291,9 +408,14 @@ class ARPredictor(nn.Module):
         )
 
     def forward(self, x, c):
-        """
-        x: (B, T, d)
-        c: (B, T, act_dim)
+        """Predict embeddings conditioned on action embeddings.
+
+        Args:
+            x: Input embeddings with shape ``(batch, time, dimension)``.
+            c: Action conditioning with matching batch and time dimensions.
+
+        Returns:
+            Predicted embedding sequence.
         """
         T = x.size(1)
         x = x + self.pos_embedding[:, :T]

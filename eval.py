@@ -17,6 +17,11 @@ GAMES = [
 
 @hydra.main(version_base=None, config_path='./config', config_name='config')
 def run(cfg):
+    """Evaluate saved models for each configured Atari game.
+
+    Args:
+        cfg: Hydra configuration containing model, checkpoint, and evaluation settings.
+    """
     np.random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
     torch.set_float32_matmul_precision("high")

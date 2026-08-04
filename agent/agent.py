@@ -6,12 +6,23 @@ from torch.distributions import Categorical
 import torch.nn.functional as F
 
 def symlog(x):
+    """Apply the signed logarithm transform to a tensor."""
     return x.sign() * torch.log1p(x.abs())
 
 def symexp(x):
+    """Apply the inverse signed logarithm transform to a tensor."""
     return x.sign() * torch.expm1(x.abs())
 
 def two_hot(x, bins):
+    """Encode values by linearly interpolating between adjacent bins.
+
+    Args:
+        x: Values to encode.
+        bins: Ordered bin centers spanning the supported value range.
+
+    Returns:
+        A tensor containing a two-hot distribution for each input value.
+    """
     x = x.clamp(bins[0], bins[-1])
     position = (x - bins[0]) / (bins[-1] - bins[0]) * (bins.numel() - 1)
     lower = position.floor().long()
@@ -25,9 +36,15 @@ def two_hot(x, bins):
     )
 
 class ReturnNorm(nn.Module):
-    """SGF percentile-based return normalization."""
+    """Percentile-based return normalization."""
 
     def __init__(self, decay=0.99, device=None):
+        """Initialize running return quantiles.
+
+        Args:
+            decay: Exponential decay applied to the running quantiles.
+            device: Device on which to allocate the normalization buffers.
+        """
         super().__init__()
         self.register_buffer("quantiles", torch.tensor([0.05, 0.95], device=device))
         self.register_buffer("decay", torch.tensor(decay, device=device))
@@ -37,6 +54,7 @@ class ReturnNorm(nn.Module):
 
     @torch.no_grad()
     def update(self, returns):
+        """Update the running return range from a batch of returns."""
         returns = returns.float()
         return_low, return_high = torch.quantile(
             returns.flatten(),
@@ -50,6 +68,7 @@ class ReturnNorm(nn.Module):
         ))
 
     def forward(self, returns):
+        """Normalize returns using the running percentile range."""
         return (returns - self.low) / self.scale
 
 @torch.no_grad()
@@ -61,6 +80,19 @@ def compute_lambda_returns(
     gamma,
     lambda_,
 ):
+    """Compute temporally bootstrapped lambda returns.
+
+    Args:
+        rew: Reward tensor with batch and time dimensions.
+        end: Tensor indicating true episode terminations.
+        trunc: Tensor indicating truncated episodes.
+        val_bootstrap: Value estimates used for temporal bootstrapping.
+        gamma: Reward discount factor.
+        lambda_: Lambda-return mixing factor.
+
+    Returns:
+        The lambda return for every batch and time position.
+    """
     assert rew.ndim == 2 and rew.size() == end.size() == trunc.size() == val_bootstrap.size()
 
     end = end.float()
@@ -83,16 +115,7 @@ def compute_lambda_returns(
     return lambda_returns
 
 class ActorCritic(nn.Module):
-    """
-    Recurrent actor-critic that receives latent states directly.
-
-    Input:
-        obs: (b, z)
-
-    Output:
-        act_logit: (b, num_actions)
-        val_logit: (b, 255)
-    """
+    """Feed-forward actor-critic that operates directly on latent states."""
 
     def __init__(
         self,
@@ -100,12 +123,18 @@ class ActorCritic(nn.Module):
         hidden_dim,
         num_actions,
     ):
+        """Initialize the actor and critic networks.
+
+        Args:
+            input_dim: Size of each input latent state.
+            hidden_dim: Width of the actor and critic hidden layers.
+            num_actions: Number of discrete actions produced by the actor.
+        """
         super().__init__()
 
         self.hidden_dim = hidden_dim
         self.register_buffer("value_bins", torch.linspace(-20, 20, 255))
 
-        self.lstm_adapter = nn.Identity()
         self.actor_adapter = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -123,7 +152,6 @@ class ActorCritic(nn.Module):
             nn.SiLU(),
         )
 
-        self.lstm = nn.Identity()
         self.critic_linear = nn.Linear(hidden_dim, self.value_bins.numel())
         self.actor_linear = nn.Linear(hidden_dim, num_actions)
 
@@ -134,32 +162,36 @@ class ActorCritic(nn.Module):
 
     @property
     def device(self) -> torch.device:
+        """Return the device containing the actor-critic parameters."""
         return self.actor_linear.weight.device
 
     def decode_value(self, val_logit):
+        """Decode categorical value logits into scalar values."""
         val_logit = val_logit.float()
         return (val_logit.softmax(dim=-1) * symexp(self.value_bins)).sum(dim=-1)
 
-    @torch.no_grad()
-    def burn_in(self, context):                 # (b, t, z)
-        # LSTM burn-in is disabled
-        return None
+    def predict_act_value(self, obs):
+        """Predict action and value logits from latent observations.
 
-    def predict_act_value(self, obs):            # (b, z)
+        Args:
+            obs: Latent observations with one, two, or three dimensions.
+
+        Returns:
+            A tuple of action logits, value logits, and input features.
+        """
         assert obs.ndim in (1, 2, 3)
 
         obs = obs.to(self.device)
 
-        obs = self.lstm_adapter(obs)
-        features = self.lstm(obs)
+        features = obs
         act_logit = self.actor_linear(self.actor_adapter(features))
         val_logit = self.critic_linear(self.critic_adapter(features))
 
         return act_logit, val_logit, features
 
 class Agent(nn.Module):
-    """
-    """
+    """Train and evaluate an actor-critic policy in imagined environments."""
+
     def __init__(
         self,
         input_dim,
@@ -167,15 +199,23 @@ class Agent(nn.Module):
         num_envs,
         num_actions,
         rollout_steps,
-        # burn_in_len,
         device,
     ):
+        """Initialize the policy, target critic, and return normalizer.
+
+        Args:
+            input_dim: Size of each latent observation.
+            hidden_dim: Width of the actor and critic hidden layers.
+            num_envs: Number of parallel imagined environments.
+            num_actions: Number of discrete actions available to the policy.
+            rollout_steps: Number of steps in each imagined rollout.
+            device: Device on which to run the agent.
+        """
         super().__init__()
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
         self.num_envs = num_envs
         self.rollout_steps = rollout_steps
-        # self.burn_in_len = burn_in_len
 
         self.device = torch.device(device)
         self.model = ActorCritic(
@@ -191,6 +231,11 @@ class Agent(nn.Module):
 
     @torch.no_grad()
     def update_critic_target(self, decay):
+        """Update target-critic parameters with exponential averaging.
+
+        Args:
+            decay: Fraction of the previous target parameters to retain.
+        """
         if decay == 1:
             return
 
@@ -213,24 +258,17 @@ class Agent(nn.Module):
                     difference = target_parameter - source_parameter
                     difference.mul_(1.0 - decay)
                     target_parameter.sub_(difference)
-
-    def set_memory(self, hx_cx):
-        return None
-
-    def reset(self, n):
-        return None
-
-    def clear(self):
-        return None
-
-    @torch.no_grad()
-    def burn_in(self, context):
-        # LSTM burn-in is disabled
-        return None
-    
     @torch.no_grad()
     def act(self, obs, deterministic, temperature=1.0):
-        """
+        """Select an action from latent observations.
+
+        Args:
+            obs: A single latent observation.
+            deterministic: Whether to select the highest-logit action.
+            temperature: Sampling temperature used for stochastic actions.
+
+        Returns:
+            The selected action as a Python integer.
         """
         if obs.ndim == 1:
             obs = obs.unsqueeze(0)
@@ -245,24 +283,23 @@ class Agent(nn.Module):
 
     @torch.no_grad()
     def imagine(self, imagination_env):
-        """
-        Collects one imagined rollout.
+        """Collect one rollout from an imagination environment.
 
         The imagination environment does not reset internally after
         termination/truncation. Therefore, a mask is created so that
         the loss ignores all steps after the first dead step.
+
+        Args:
+            imagination_env: Batched world-model environment to roll out.
+
+        Returns:
+            A dictionary containing rollout tensors for policy optimization.
         """
         with torch.no_grad():
             context = imagination_env.reset(self.num_envs)              # (b, t, z)
 
         context = context.to(self.device)
-        obs = context[:, -1]                                            # (b, z)
-
-        # LSTM reset and burn-in are disabled
-        
-        # self.reset(self.num_envs)
-        # burn_in_context = context[:, -self.burn_in_len - 1 : -1]
-        # _ = self.burn_in(burn_in_context)
+        obs = context[:, -1]
 
         all_obs = []
         all_actions = []
@@ -328,6 +365,15 @@ class Agent(nn.Module):
         rollout,
         cfg,
     ):
+        """Compute actor and critic losses for an imagined rollout.
+
+        Args:
+            rollout: Mapping of tensors produced by :meth:`imagine`.
+            cfg: Agent-training configuration containing loss coefficients.
+
+        Returns:
+            A tuple containing actor loss, critic loss, and detached metrics.
+        """
         gamma = cfg.gamma
         lambda_ = cfg.lambda_
 

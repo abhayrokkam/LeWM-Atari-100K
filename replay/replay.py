@@ -20,6 +20,16 @@ class Replay:
         mode="w",
         metadata=None,
     ):
+        """Initialize replay tensors and their HDF5 backing file.
+
+        Args:
+            path: Path of the HDF5 replay snapshot.
+            obs_shape: Shape of a single stored observation.
+            capacity: Maximum number of transitions held in memory.
+            device: Device on which to allocate replay tensors.
+            mode: HDF5 file opening mode.
+            metadata: Optional metadata persisted with the replay.
+        """
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -73,6 +83,7 @@ class Replay:
             self._restore()
 
     def _init_datasets(self):
+        """Create empty HDF5 datasets when the replay file is new."""
         if "obs" in self.file:
             if self.file["obs"].dtype != np.dtype("uint8"):
                 raise ValueError("Existing replay observations must use uint8 storage")
@@ -138,6 +149,7 @@ class Replay:
         self.file.attrs["metadata_json"] = json.dumps(self.metadata, sort_keys=True)
 
     def _restore(self):
+        """Restore in-memory replay state from the HDF5 datasets."""
         total_steps = int(self.file["action"].shape[0])
         if total_steps > self.capacity:
             raise ValueError("Existing replay is larger than the configured capacity")
@@ -158,31 +170,48 @@ class Replay:
 
     @property
     def size(self):
+        """Return the number of transitions currently available in memory."""
         return min(self._total_steps, self.capacity)
 
     @property
     def total_steps(self):
+        """Return the total number of transitions appended to the replay."""
         return self._total_steps
 
     @property
     def num_episodes(self):
+        """Return the number of episodes recorded by the replay."""
         return len(self._episode_lengths)
 
     @property
     def episode_lengths(self):
+        """Return the recorded lengths of all replay episodes."""
         return self._episode_lengths
 
     @property
     def episode_offsets(self):
+        """Return the global starting step of each replay episode."""
         return self._episode_offsets
 
     def _start_new_episode(self):
+        """Initialize bookkeeping for a newly appended episode."""
         self._episode_offsets.append(self._total_steps)
         self._episode_lengths.append(0)
         self._current_episode_idx = len(self._episode_lengths) - 1
         self._need_new_episode = False
 
     def append(self, obs, action, reward, done):
+        """Append one environment transition to the replay.
+
+        Args:
+            obs: Observation associated with the transition.
+            action: Discrete action taken from the observation.
+            reward: Reward received for the transition.
+            done: Whether the transition ends its episode.
+
+        Raises:
+            ValueError: If the action cannot be stored as an unsigned byte.
+        """
         if self._total_steps - self._flushed_steps >= self.capacity:
             self.flush()
 
@@ -212,6 +241,7 @@ class Replay:
             self._need_new_episode = True
 
     def flush(self):
+        """Persist all transitions and episode metadata not yet on disk."""
         if self._flushed_steps == self._total_steps:
             return
 
@@ -235,14 +265,17 @@ class Replay:
         self.file.flush()
 
     def close(self):
+        """Flush pending transitions and close the HDF5 replay file."""
         if self.file:
             self.flush()
             self.file.close()
 
     def __enter__(self):
+        """Return this replay from a context manager."""
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        """Close the replay when leaving a context manager."""
         self.close()
 
 
@@ -258,6 +291,16 @@ class ReplaySequenceDataset(Dataset):
         allow_cross_episode: bool = False,
         keys: Sequence[str] = ("obs", "action", "reward", "done"),
     ):
+        """Initialize fixed-length sampling over a replay.
+
+        Args:
+            replay: In-memory replay from which sequences are sampled.
+            seq_len: Number of consecutive transitions per sequence.
+            batch_size: Default number of sequences per training batch.
+            num_batches: Number of sampled batches exposed by the dataset.
+            allow_cross_episode: Whether sampled sequences may span episodes.
+            keys: Replay tensor names included in sampled batches.
+        """
         self.replay = replay
         self.seq_len = int(seq_len)
         self.batch_size = int(batch_size)
@@ -278,6 +321,11 @@ class ReplaySequenceDataset(Dataset):
         self.refresh()
 
     def refresh(self):
+        """Refresh replay metadata and resample dataset start positions.
+
+        Returns:
+            The number of sampled sequence starts now available.
+        """
         self.num_steps = self.replay.total_steps
         self.num_episodes = self.replay.num_episodes
         self.oldest_step = max(0, self.num_steps - self.replay.capacity)
@@ -295,12 +343,18 @@ class ReplaySequenceDataset(Dataset):
         return len(self.chosen_starts)
 
     def resample(self):
+        """Resample the sequence starts exposed through dataset indexing."""
         self.chosen_starts = self._sample_starts(
             self.batch_size * self.num_batches
         )
         return len(self.chosen_starts)
 
     def _build_episode_groups(self):
+        """Build weighted groups of episodes eligible for sequence sampling.
+
+        Returns:
+            A tuple containing valid episode groups and normalized group weights.
+        """
         if self.allow_cross_episode:
             return (), np.array([], dtype=np.float64)
 
@@ -328,6 +382,14 @@ class ReplaySequenceDataset(Dataset):
         return tuple(valid_groups), valid_group_weights
 
     def _sample_starts(self, count):
+        """Sample valid global sequence start positions.
+
+        Args:
+            count: Number of sequence starts to sample.
+
+        Returns:
+            An array of sampled global step indices.
+        """
         if self.allow_cross_episode:
             num_valid_starts = self.num_steps - self.oldest_step - self.seq_len + 1
             if num_valid_starts <= 0:
@@ -371,6 +433,18 @@ class ReplaySequenceDataset(Dataset):
         return starts
 
     def _get_batch(self, starts, seq_len):
+        """Gather replay sequences from global start positions.
+
+        Args:
+            starts: Global step indices at which sequences begin.
+            seq_len: Number of consecutive transitions per sequence.
+
+        Returns:
+            A mapping from configured replay keys to batched tensors.
+
+        Raises:
+            RuntimeError: If no complete sequence is available.
+        """
         if len(starts) == 0:
             raise RuntimeError("Replay does not contain a complete sequence yet")
 
@@ -383,9 +457,11 @@ class ReplaySequenceDataset(Dataset):
         }
 
     def __len__(self):
+        """Return the number of sampled sequences in the dataset."""
         return len(self.chosen_starts)
 
     def __getitem__(self, idx):
+        """Return one sampled replay sequence by dataset index."""
         batch = self._get_batch(
             np.asarray([self.chosen_starts[idx]], dtype=np.int64),
             self.seq_len,
@@ -393,9 +469,22 @@ class ReplaySequenceDataset(Dataset):
         return {key: value[0] for key, value in batch.items()}
 
     def sample_batch(self, count):
+        """Sample a fresh batch of full-length replay sequences."""
         return self._get_batch(self._sample_starts(count), self.seq_len)
 
     def sample_context(self, count, history_size):
+        """Sample random history windows from replay sequences.
+
+        Args:
+            count: Number of history windows to sample.
+            history_size: Number of transitions in each history window.
+
+        Returns:
+            A mapping from configured replay keys to context tensors.
+
+        Raises:
+            ValueError: If the history is longer than the dataset sequence.
+        """
         if history_size > self.seq_len:
             raise ValueError("history_size cannot exceed the replay sequence length")
 
@@ -407,4 +496,5 @@ class ReplaySequenceDataset(Dataset):
         return self._get_batch(starts + offsets, history_size)
 
     def close(self):
+        """Release dataset resources; the dataset currently owns none."""
         pass

@@ -3,9 +3,7 @@ import torch
 from atari.preprocess import normalize_obs
 
 class ImaginationEnv:
-    """
-    Batched Env
-    """
+    """Batched latent environment driven by a learned world model."""
     def __init__(
         self,
         max_horizon,
@@ -13,6 +11,14 @@ class ImaginationEnv:
         history_size,
         dataset,
     ):
+        """Initialize the imagination environment.
+
+        Args:
+            max_horizon: Maximum number of imagined steps before truncation.
+            world_model: World model used to encode and predict transitions.
+            history_size: Number of latent history steps retained.
+            dataset: Replay-backed dataset used to sample initial contexts.
+        """
         self.world_model = world_model
         self.dataset = dataset
         self.history_size = history_size
@@ -26,6 +32,14 @@ class ImaginationEnv:
 
     @torch.no_grad()
     def _sample_context(self, batch_size):
+        """Sample and encode initial latent contexts.
+
+        Args:
+            batch_size: Number of independent contexts to sample.
+
+        Returns:
+            A tuple of state embeddings and preceding action embeddings.
+        """
         batch = self.dataset.sample_context(batch_size, self.history_size)
         obs = normalize_obs(batch['obs'].to(self.device, non_blocking=True))
         actions = batch['action'].to(self.device, non_blocking=True).long()
@@ -36,12 +50,29 @@ class ImaginationEnv:
 
     @torch.no_grad()
     def reset(self, batch_size=None):
+        """Reset a batch of imagined trajectories from replay contexts.
+
+        Args:
+            batch_size: Number of imagined trajectories to initialize.
+
+        Returns:
+            The sampled latent-state histories.
+        """
         self.elapsed = torch.zeros(batch_size, device=self.device)
         self.emb_history, self.emb_act_history = self._sample_context(batch_size)
         return self.emb_history
 
     @torch.no_grad()
     def step(self, action):
+        """Advance every imagined trajectory by one action.
+
+        Args:
+            action: Discrete action tensor for the trajectory batch.
+
+        Returns:
+            Next latent states, rewards, termination flags, truncation flags,
+            and an information dictionary containing combined done flags.
+        """
         act_emb = self.world_model.encode_action(action).unsqueeze(1)
         self.emb_act_history = torch.cat([self.emb_act_history, act_emb], dim=1)
 

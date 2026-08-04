@@ -4,6 +4,5 @@ input_dim: ${embed_dim}
 hidden_dim: ${embed_dim}
 num_envs: 2560
 rollout_steps: 6
-# burn_in_len: 3
 num_actions: ???
 device: ${device}

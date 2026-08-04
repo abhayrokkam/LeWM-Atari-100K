@@ -19,35 +19,32 @@ def collect_real_interactions(
         is_random,
         obs,
         agent,
-        obs_history,
         world_model,
         env,
         writer,
         device,
         precision,
 ):
-    """
-    collect given number of real interactions
+    """Collect interactions from the Atari environment into replay.
+
+    Args:
+        num_interactions: Number of environment steps to collect.
+        is_random: Whether to select uniformly random actions.
+        obs: Observation from which collection should continue.
+        agent: Policy used for non-random action selection.
+        world_model: Model used to encode observations for the policy.
+        env: Atari environment to step.
+        writer: Replay writer that receives collected transitions.
+        device: Device used for model inference.
+        precision: Mixed-precision mode used for model inference.
+
+    Returns:
+        The observation from which the next collection should continue.
     """
     agent.eval()
     world_model.eval()
     device_type = torch.device(device).type
     amp_enabled = precision == 'bf16-mixed'
-
-    # LSTM reset, observation history, and burn-in are disabled
-
-    # if not is_random:
-        # agent.reset(1)
-        # if obs_history:
-        #     context = torch.from_numpy(np.stack(obs_history)).unsqueeze(0).to(device)
-        #     context = normalize_obs(context)
-        #     with torch.autocast(
-        #         device_type=device_type,
-        #         dtype=torch.bfloat16,
-        #         enabled=amp_enabled,
-        #     ):
-        #         context_emb = world_model.encode(context)
-        #         agent.burn_in(context_emb)
 
     for _ in range(num_interactions):
         if is_random:
@@ -77,24 +74,12 @@ def collect_real_interactions(
             done,
         )
 
-        # LSTM-only observation history management is disabled
-
-        # obs_history.append(obs)
-        # obs_history = obs_history[-agent.burn_in_len:]
-
         obs = next_obs
         
         if terminated or truncated:
             obs, _ = env.reset()
 
-            # obs_history = []
-            # if not is_random:
-            #     agent.reset(1)
-
-    # if not is_random:
-    #     agent.clear()
-    
-    return obs, obs_history
+    return obs
 
 def train_world_model(
         world_model,
@@ -108,7 +93,22 @@ def train_world_model(
         refresh_dataset=True,
         track_metrics=True,
 ):
-    """
+    """Train the world model for a configured number of optimizer steps.
+
+    Args:
+        world_model: World model to optimize.
+        dataset: Replay-backed dataset that supplies training batches.
+        num_steps: Number of optimizer steps to run.
+        trainer_cfg: Configuration for precision and gradient clipping.
+        loss_weights: Weights applied to the world-model loss terms.
+        history_size: Number of latent history steps used for prediction.
+        optimizer: Optimizer for the world-model parameters.
+        device: Device used for training batches and autocasting.
+        refresh_dataset: Whether to refresh the dataset before training.
+        track_metrics: Whether to aggregate and return loss metrics.
+
+    Returns:
+        Mean loss metrics, or an empty dictionary when tracking is disabled.
     """
     if refresh_dataset:
         dataset.refresh()
@@ -183,7 +183,18 @@ def train_agent(
         imagination_env,
         track_metrics=True,
 ):
-    """
+    """Train the actor and critic on imagined rollouts.
+
+    Args:
+        agent: Agent whose actor and critic are optimized.
+        actor_optimizer: Optimizer for the actor parameters.
+        critic_optimizer: Optimizer for the critic parameters.
+        trainer_cfg: Agent-training configuration.
+        imagination_env: Environment backed by the world model.
+        track_metrics: Whether to aggregate and return training metrics.
+
+    Returns:
+        Mean training metrics, or an empty dictionary when tracking is disabled.
     """
     agent.train()
     imagination_env.world_model.eval()
@@ -225,8 +236,6 @@ def train_agent(
         critic_optimizer.step()
         agent.update_critic_target(trainer_cfg.target_decay)
 
-        # agent.clear()
-
         if track_metrics:
             detached_metrics = {
                 name: value.detach().float()
@@ -266,7 +275,24 @@ def eval_agent(
         epsilon,
         noop_max,
 ):
-    """
+    """Evaluate an agent across parallel Atari environments.
+
+    Args:
+        episodes: Number of evaluation episodes.
+        parallel_envs: Maximum number of parallel environments.
+        per_episode_limit: Maximum number of steps per episode.
+        agent: Agent to evaluate.
+        world_model: World model used to encode observations.
+        env_cfg: Hydra configuration for the evaluation environment.
+        device: Device used for model inference.
+        seed: Random seed for environments and action sampling.
+        precision: Mixed-precision mode used for model inference.
+        temperature: Temperature applied to policy logits.
+        epsilon: Probability of replacing a policy action with a random action.
+        noop_max: Maximum number of no-op actions during environment reset.
+
+    Returns:
+        Aggregate reward and episode-length statistics.
     """
     world_model.eval()
     agent.eval()
@@ -295,7 +321,6 @@ def eval_agent(
     try:
         with torch.random.fork_rng():
             torch.manual_seed(seed)
-            # _ = agent.reset(num_envs)
             obs, _ = eval_env.reset(
                 seed=[int(seed + episode_idx) for episode_idx in episode_ids]
             )
@@ -357,7 +382,6 @@ def eval_agent(
                         options={"reset_mask": reset_mask.astype(np.bool_)},
                     )
     finally:
-        # agent.clear()
         eval_env.close()
 
     result = {
@@ -375,6 +399,11 @@ def eval_agent(
 
 @hydra.main(version_base=None, config_path='./config', config_name='config')
 def run(cfg):
+    """Run the configured data collection and training pipeline.
+
+    Args:
+        cfg: Hydra configuration for the full experiment.
+    """
     # Seeding
     random.seed(cfg.seed)
     np.random.seed(cfg.seed)
@@ -435,9 +464,6 @@ def run(cfg):
     # Initial Observation
     obs, _ = atari_env.reset(seed=cfg.seed)
 
-    # Agent Setup
-    obs_history = []
-
     # Optimizer
     wm_optimizer = build_optimizer(
         world_model.parameters(),
@@ -473,12 +499,11 @@ def run(cfg):
 
     # Warm-up
     warmup_interactions = cfg.collection_schedule.warmup_interactions
-    obs, obs_history = collect_real_interactions(
+    obs = collect_real_interactions(
         num_interactions=warmup_interactions,
         is_random=True,
         obs=obs,
         agent=agent,
-        obs_history=obs_history,
         world_model=world_model,
         env=atari_env,
         writer=replay_writer,
@@ -530,12 +555,11 @@ def run(cfg):
 
         # Collection
         total_collected_interactions += collection_per_epoch
-        obs, obs_history = collect_real_interactions(
+        obs = collect_real_interactions(
             num_interactions=collection_per_epoch,
             is_random=False,
             obs=obs,
             agent=agent,
-            obs_history=obs_history,
             world_model=world_model,
             env=atari_env,
             writer=replay_writer,

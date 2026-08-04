@@ -39,8 +39,8 @@ ATARI_100K_GAMES = {
 }
 
 class AtariEnv(gym.Env):
-    """
-    """
+    """Atari-100K environment with frame preprocessing and episode tracking."""
+
     def __init__(
             self,
             game,
@@ -54,6 +54,23 @@ class AtariEnv(gym.Env):
             full_action_space=False,
             render_mode=None
     ):
+        """Initialize a preprocessed Atari environment.
+
+        Args:
+            game: Atari-100K game identifier.
+            img_size: Intermediate image size used by Atari preprocessing.
+            processed_img_size: Final square image size returned to callers.
+            action_repeat: Number of frames for which each action is repeated.
+            noop_max: Maximum number of no-op actions applied during reset.
+            repeat_action_probability: Probability of repeating the prior action.
+            terminal_on_life_loss: Whether losing a life ends an episode.
+            grayscale_obs: Whether Atari preprocessing returns grayscale frames.
+            full_action_space: Whether to expose the full ALE action space.
+            render_mode: Optional Gymnasium rendering mode.
+
+        Raises:
+            ValueError: If ``game`` is not part of the Atari-100K benchmark.
+        """
         super().__init__()
         self.render_mode = render_mode
         if game not in ATARI_100K_GAMES:
@@ -100,14 +117,21 @@ class AtariEnv(gym.Env):
 
         self.preprocessor = get_img_preprocessor(source='obs', target='obs', img_size=processed_img_size)
 
-    def _process_obs(self,obs):
+    def _process_obs(self, obs):
+        """Convert and resize an environment observation."""
         batch = {'obs': _to_chw(obs)}
         batch = self.preprocessor(batch)
         return batch['obs'].cpu().numpy()
 
     def reset(self, seed=None, options=None):
-        """
-        Returns observation, info
+        """Reset the environment and episode counters.
+
+        Args:
+            seed: Optional random seed for the environment.
+            options: Optional environment-specific reset options.
+
+        Returns:
+            A tuple containing the processed observation and reset information.
         """
         obs, info = self.env.reset(seed=seed, options=options)
         self.episode_return = 0.0
@@ -116,8 +140,14 @@ class AtariEnv(gym.Env):
         return self._process_obs(obs), info
     
     def step(self, action):
-        """
-        Returns the usual 5 values that a env.step() returns
+        """Step the environment and update episode statistics.
+
+        Args:
+            action: Discrete action to apply.
+
+        Returns:
+            Processed observation, reward, termination flag, truncation flag,
+            and environment information.
         """
         obs, reward, terminated, truncated, info = self.env.step(int(action))
 
@@ -127,7 +157,9 @@ class AtariEnv(gym.Env):
         return self._process_obs(obs), reward, terminated, truncated, info
     
     def sample_action(self):
+        """Sample and return a random discrete action."""
         return int(self.action_space.sample())
 
     def close(self):
+        """Close the wrapped Atari environment."""
         self.env.close()
