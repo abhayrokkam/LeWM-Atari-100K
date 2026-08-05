@@ -264,25 +264,20 @@ class LeWM(nn.Module):
         act_emb = self.encode_action(actions)
         pred_emb = self.predicted_sequence(emb, act_emb, history_size)
 
-        emb_detached = emb.detach()
-        act_emb_detached = act_emb.detach()
-
-        pred_loss = (
-            emb[:, 1:, :] - pred_emb[:, :-1, :]
-        ).pow(2).mean()
+        pred_loss = (detach_clone(emb[:, 1:, :]) - pred_emb[:, :-1, :]).pow(2).mean()
         sigreg_loss = self.sigreg(emb.transpose(0, 1))
 
         pred_rew = self.predict_reward(
-            emb_detached[:, :-1, :],
-            act_emb_detached[:, :-1, :],
-            emb_detached[:, 1:, :],
+            emb[:, :-1, :],
+            act_emb[:, :-1, :],
+            emb[:, 1:, :],
         )
         reward_targets = two_hot(symlog(detach_clone(rewards[:, :-1])), self.reward_bins)
 
         pred_done = self.predict_done(
-            emb_detached[:, :-1, :],
-            act_emb_detached[:, :-1, :],
-            emb_detached[:, 1:, :],
+            emb[:, :-1, :],
+            act_emb[:, :-1, :],
+            emb[:, 1:, :],
         )
         done_targets = detach_clone(dones[:, :-1]).long()
 
