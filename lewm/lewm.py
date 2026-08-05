@@ -1,3 +1,5 @@
+import copy
+
 import torch
 import torch.nn.functional as F
 from einops import rearrange
@@ -51,6 +53,7 @@ class LeWM(nn.Module):
         done_head,
         projector=None,
         pred_proj=None,
+        ema_momentum=0.998,
     ):
         """Initialize world-model encoders, predictors, and transition heads.
 
@@ -62,6 +65,7 @@ class LeWM(nn.Module):
             done_head: Module that predicts termination logits.
             projector: Optional projection applied to image embeddings.
             pred_proj: Optional projection applied to predicted embeddings.
+            ema_momentum: Momentum used to update the target observation encoder.
         """
         super().__init__()
 
@@ -73,11 +77,27 @@ class LeWM(nn.Module):
         self.projector = projector or nn.Identity()
         self.pred_proj = pred_proj or nn.Identity()
 
+        self.target_encoder = copy.deepcopy(self.encoder)
+        self.target_projector = copy.deepcopy(self.projector)
+        self.target_encoder.requires_grad_(False)
+        self.target_projector.requires_grad_(False)
+        self.target_encoder.eval()
+        self.target_projector.eval()
+
+        self.register_buffer("ema_momentum", torch.tensor(ema_momentum))
+
         self.sigreg = SIGReg()
 
         reward_bins = torch.linspace(-15, 15, 255)
         self.register_buffer("reward_bins", reward_bins)
         self.register_buffer("reward_bins_linear", symexp(reward_bins))
+
+    def train(self, mode=True):
+        """Set training mode while keeping the EMA target branch in evaluation mode."""
+        super().train(mode)
+        self.target_encoder.eval()
+        self.target_projector.eval()
+        return self
 
     def encode(self, pixels):
         """Encode preprocessed Atari frames into latent sequences.
@@ -94,6 +114,43 @@ class LeWM(nn.Module):
         emb = output.last_hidden_state[:, 0]                                            # (bt, tokens, d) -> (bt, z)
         emb = self.projector(emb)                                                       # (bt, z) -> (bt, z)
         return rearrange(emb, "(b t) d -> b t d", b=b)                                  # (bt, z) -> (b, t, z)
+
+    @torch.no_grad()
+    def encode_target(self, pixels):
+        """Encode prediction targets with the EMA observation encoder."""
+        b = pixels.size(0)
+        flattened = rearrange(pixels, "b t c h w -> (b t) c h w")
+        output = self.target_encoder(flattened, interpolate_pos_encoding=True)
+        emb = output.last_hidden_state[:, 0]
+        emb = self.target_projector(emb)
+        return rearrange(emb, "(b t) d -> b t d", b=b)
+
+    @torch.no_grad()
+    def update_target_encoder(self):
+        """Update the target observation encoder from the online encoder by EMA."""
+        module_pairs = (
+            (self.encoder, self.target_encoder),
+            (self.projector, self.target_projector),
+        )
+        for online_module, target_module in module_pairs:
+            for online_param, target_param in zip(
+                online_module.parameters(),
+                target_module.parameters(),
+            ):
+                target_param.mul_(self.ema_momentum).add_(
+                    (1.0 - self.ema_momentum) * online_param.detach()
+                )
+
+            for online_buffer, target_buffer in zip(
+                online_module.buffers(),
+                target_module.buffers(),
+            ):
+                if target_buffer.is_floating_point():
+                    target_buffer.mul_(self.ema_momentum).add_(
+                        (1.0 - self.ema_momentum) * online_buffer
+                    )
+                else:
+                    target_buffer.copy_(online_buffer)
 
     def encode_action(self, actions):
         """Encode integer Atari actions as embedding sequences."""
@@ -247,42 +304,32 @@ class LeWM(nn.Module):
             loss_weights,
             history_size = 3,
     ):
-        """Compute all world-model training losses.
+        """
+        Input: Preprocessed observations, actions,
+                rewards, dones, loss_weights: dict
+        Output: Dictionary containing all loss terms
 
-        Args:
-            observations: Batch of preprocessed observation sequences.
-            actions: Batch of discrete action sequences.
-            rewards: Reward tensor with batch and time dimensions.
-            dones: Termination tensor with batch and time dimensions.
-            loss_weights: Mapping of loss names to scalar weights.
-            history_size: Maximum latent history used for prediction.
-
-        Returns:
-            A dictionary containing each loss term and their weighted total.
+        need to send rewards and dones as tensors of shape (b, t)
         """
         emb = self.encode(observations)
+        target_emb = self.encode_target(observations)
         act_emb = self.encode_action(actions)
         pred_emb = self.predicted_sequence(emb, act_emb, history_size)
 
-        emb_detached = emb.detach()
-        act_emb_detached = act_emb.detach()
-
-        pred_loss = (
-            emb[:, 1:, :] - pred_emb[:, :-1, :]
-        ).pow(2).mean()
+        pred_loss = (target_emb[:, 1:, :] - pred_emb[:, :-1, :]).pow(2).mean()
         sigreg_loss = self.sigreg(emb.transpose(0, 1))
 
         pred_rew = self.predict_reward(
-            emb_detached[:, :-1, :],
-            act_emb_detached[:, :-1, :],
-            emb_detached[:, 1:, :],
+            emb[:, :-1, :],
+            act_emb[:, :-1, :],
+            emb[:, 1:, :],
         )
         reward_targets = two_hot(symlog(detach_clone(rewards[:, :-1])), self.reward_bins)
 
         pred_done = self.predict_done(
-            emb_detached[:, :-1, :],
-            act_emb_detached[:, :-1, :],
-            emb_detached[:, 1:, :],
+            emb[:, :-1, :],
+            act_emb[:, :-1, :],
+            emb[:, 1:, :],
         )
         done_targets = detach_clone(dones[:, :-1]).long()
 
@@ -291,12 +338,12 @@ class LeWM(nn.Module):
         don_loss = F.cross_entropy(pred_done.transpose(1, 2), done_targets)
 
         total_loss = (
-            (loss_weights['pred_loss'] * pred_loss) 
-            + (loss_weights['sigreg_loss'] * sigreg_loss) 
-            + ((loss_weights['rew_loss'] * rew_loss)) 
+            (loss_weights['pred_loss'] * pred_loss)
+            + (loss_weights['sigreg_loss'] * sigreg_loss)
+            + ((loss_weights['rew_loss'] * rew_loss))
             + (loss_weights['don_loss'] * don_loss)
         )
-        
+
         losses = {
             'pred_loss': pred_loss,
             'sigreg_loss': sigreg_loss,

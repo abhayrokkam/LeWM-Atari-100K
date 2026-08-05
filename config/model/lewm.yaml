@@ -1,5 +1,7 @@
 _target_: lewm.lewm.LeWM
 
+ema_momentum: 0.998
+
 encoder:
   _target_: stable_pretraining.backbone.utils.vit_hf
   size: tiny
