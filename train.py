@@ -466,7 +466,11 @@ def run(cfg):
 
     # Optimizer
     wm_optimizer = build_optimizer(
-        world_model.parameters(),
+        (
+            parameter
+            for parameter in world_model.parameters()
+            if parameter.requires_grad
+        ),
         cfg.trainer.optimizer,
     )
     actor_parameters = (
