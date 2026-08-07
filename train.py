@@ -149,6 +149,7 @@ def train_world_model(
             torch.nn.utils.clip_grad_norm_(world_model.parameters(), clip_val)
 
         optimizer.step()
+        world_model.update_target_encoder()
 
         if track_metrics:
             detached_losses = {
@@ -466,7 +467,11 @@ def run(cfg):
 
     # Optimizer
     wm_optimizer = build_optimizer(
-        world_model.parameters(),
+        (
+            parameter
+            for parameter in world_model.parameters()
+            if parameter.requires_grad
+        ),
         cfg.trainer.optimizer,
     )
     actor_parameters = (
