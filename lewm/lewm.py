@@ -66,6 +66,7 @@ class LeWM(nn.Module):
         super().__init__()
 
         self.encoder = encoder
+        self.encoder.fc = nn.Identity()
         self.predictor = predictor
         self.action_encoder = action_encoder
         self.reward_head = reward_head
@@ -90,8 +91,7 @@ class LeWM(nn.Module):
         """
         b = pixels.size(0)
         flattened = rearrange(pixels, "b t c h w -> (b t) c h w")                       # (b, t, c, h, w) -> (bt, c, h, w)
-        output = self.encoder(flattened, interpolate_pos_encoding=True)                 # (bt, c, h, w) -> (bt, tokens, z)
-        emb = output.last_hidden_state[:, 0]                                            # (bt, tokens, d) -> (bt, z)
+        emb = self.encoder(flattened)                                                   # (bt, c, h, w) -> (bt, z)
         emb = self.projector(emb)                                                       # (bt, z) -> (bt, z)
         return rearrange(emb, "(b t) d -> b t d", b=b)                                  # (bt, z) -> (b, t, z)
 
