@@ -240,6 +240,21 @@ class Replay:
             self._current_episode_idx = None
             self._need_new_episode = True
 
+    def get_recent_observations(self, count):
+        """Return recent observations from the unfinished episode only."""
+        count = int(count)
+        if count <= 0 or self._need_new_episode:
+            return self.obs[:0]
+
+        episode_length = self._episode_lengths[self._current_episode_idx]
+        available = min(count, episode_length, self.capacity)
+        indices = torch.arange(
+            self._total_steps - available,
+            self._total_steps,
+            device=self.device,
+        ) % self.capacity
+        return self.obs.index_select(0, indices)
+
     def flush(self):
         """Persist all transitions and episode metadata not yet on disk."""
         if self._flushed_steps == self._total_steps:

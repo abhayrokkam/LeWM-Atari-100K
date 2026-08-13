@@ -31,36 +31,47 @@ class ImaginationEnv:
         self.emb_act_history = None
 
     @torch.no_grad()
-    def _sample_context(self, batch_size):
+    def _sample_context(self, batch_size, context_size):
         """Sample and encode initial latent contexts.
 
         Args:
             batch_size: Number of independent contexts to sample.
+            context_size: Number of replay observations to encode.
 
         Returns:
             A tuple of state embeddings and preceding action embeddings.
         """
-        batch = self.dataset.sample_context(batch_size, self.history_size)
+        batch = self.dataset.sample_context(batch_size, context_size)
         obs = normalize_obs(batch['obs'].to(self.device, non_blocking=True))
         actions = batch['action'].to(self.device, non_blocking=True).long()
         
         emb = self.world_model.encode(obs)
         act_emb = self.world_model.encode_action(actions)
-        return emb, act_emb[:, :-1]
+        return emb, act_emb
 
     @torch.no_grad()
-    def reset(self, batch_size=None):
+    def reset(self, batch_size=None, context_size=None):
         """Reset a batch of imagined trajectories from replay contexts.
 
         Args:
             batch_size: Number of imagined trajectories to initialize.
+            context_size: Number of replay observations returned for burn-in.
 
         Returns:
             The sampled latent-state histories.
         """
+        context_size = context_size or self.history_size
+        if context_size < self.history_size:
+            raise ValueError("context_size cannot be smaller than history_size")
+
         self.elapsed = torch.zeros(batch_size, device=self.device)
-        self.emb_history, self.emb_act_history = self._sample_context(batch_size)
-        return self.emb_history
+        context_emb, context_act_emb = self._sample_context(
+            batch_size,
+            context_size,
+        )
+        self.emb_history = context_emb[:, -self.history_size:]
+        self.emb_act_history = context_act_emb[:, -self.history_size:-1]
+        return context_emb
 
     @torch.no_grad()
     def step(self, action):

@@ -45,6 +45,22 @@ def collect_real_interactions(
     world_model.eval()
     device_type = torch.device(device).type
     amp_enabled = precision == 'bf16-mixed'
+    recurrent_state = agent.model.initial_state(1)
+
+    if not is_random:
+        burn_in_obs = writer.get_recent_observations(agent.burn_in_length)
+        if burn_in_obs.size(0) > 0:
+            burn_in_obs = normalize_obs(burn_in_obs.unsqueeze(0).to(device))
+            with torch.autocast(
+                device_type=device_type,
+                dtype=torch.bfloat16,
+                enabled=amp_enabled,
+            ):
+                burn_in_emb = world_model.encode(burn_in_obs)
+                recurrent_state = agent.model.burn_in(
+                    burn_in_emb,
+                    recurrent_state,
+                )
 
     for _ in range(num_interactions):
         if is_random:
@@ -59,8 +75,9 @@ def collect_real_interactions(
             ):
                 emb = world_model.encode(obs_tensor)
                 emb = emb.squeeze(1)
-                action = agent.act(
+                action, recurrent_state = agent.act(
                     emb,
+                    recurrent_state,
                     deterministic=False,
                 )
 
@@ -78,6 +95,7 @@ def collect_real_interactions(
         
         if terminated or truncated:
             obs, _ = env.reset()
+            recurrent_state = agent.model.initial_state(1)
 
     return obs
 
@@ -219,6 +237,7 @@ def train_agent(
         if clip_val is not None and clip_val > 0:
             actor_parameters = (
                 list(agent.model.actor_adapter.parameters())
+                + list(agent.model.actor_lstm.parameters())
                 + list(agent.model.actor_linear.parameters())
             )
             actor_grad_norm = torch.nn.utils.clip_grad_norm_(actor_parameters, clip_val)
@@ -230,6 +249,7 @@ def train_agent(
         if clip_val is not None and clip_val > 0:
             critic_parameters = (
                 list(agent.model.critic_adapter.parameters())
+                + list(agent.model.critic_lstm.parameters())
                 + list(agent.model.critic_linear.parameters())
             )
             critic_grad_norm = torch.nn.utils.clip_grad_norm_(critic_parameters, clip_val)
@@ -325,6 +345,7 @@ def eval_agent(
             obs, _ = eval_env.reset(
                 seed=[int(seed + episode_idx) for episode_idx in episode_ids]
             )
+            recurrent_state = agent.model.initial_state(num_envs)
 
             while np.any(episode_ids >= 0):
                 obs_tensor = torch.from_numpy(obs).unsqueeze(1).to(device)
@@ -336,7 +357,10 @@ def eval_agent(
                     enabled=(precision == 'bf16-mixed'),
                 ):
                     emb = world_model.encode(obs_tensor).squeeze(1)
-                    action_logits, _, _ = agent.model.predict_act_value(emb)
+                    action_logits, _, recurrent_state = agent.model.predict_act_value(
+                        emb,
+                        recurrent_state,
+                    )
                     actions = torch.distributions.Categorical(
                         logits=action_logits.float() / temperature,
                     ).sample().cpu().numpy()
@@ -378,6 +402,10 @@ def eval_agent(
 
                 reset_mask = terminated | truncated | completed
                 if np.any(reset_mask):
+                    recurrent_state = agent.model.reset_state(
+                        recurrent_state,
+                        torch.as_tensor(reset_mask, device=agent.model.device),
+                    )
                     obs, _ = eval_env.reset(
                         seed=reset_seeds,
                         options={"reset_mask": reset_mask.astype(np.bool_)},
@@ -476,10 +504,12 @@ def run(cfg):
     )
     actor_parameters = (
         list(agent.model.actor_adapter.parameters())
+        + list(agent.model.actor_lstm.parameters())
         + list(agent.model.actor_linear.parameters())
     )
     critic_parameters = (
         list(agent.model.critic_adapter.parameters())
+        + list(agent.model.critic_lstm.parameters())
         + list(agent.model.critic_linear.parameters())
     )
     agent_actor_optimizer = build_optimizer(
