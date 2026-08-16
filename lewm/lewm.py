@@ -47,35 +47,38 @@ class LeWM(nn.Module):
     def __init__(
         self,
         encoder,
-        predictor,
+        context_model,
         action_encoder,
+        transition_head,
         reward_head,
         done_head,
         projector=None,
-        pred_proj=None,
+        transition_projector=None,
         ema_momentum=0.998,
     ):
-        """Initialize world-model encoders, predictors, and transition heads.
+        """Initialize the encoders, context model, and transition heads.
 
         Args:
             encoder: Image encoder that produces latent frame embeddings.
-            predictor: Autoregressive latent-state predictor.
+            context_model: Causal Transformer that summarizes latent/action history.
             action_encoder: Encoder for discrete actions.
+            transition_head: Module that predicts the next latent state.
             reward_head: Module that predicts reward-distribution logits.
             done_head: Module that predicts termination logits.
             projector: Optional projection applied to image embeddings.
-            pred_proj: Optional projection applied to predicted embeddings.
+            transition_projector: Optional projection applied to next-latent predictions.
             ema_momentum: Momentum used to update the target observation encoder.
         """
         super().__init__()
 
         self.encoder = encoder
-        self.predictor = predictor
+        self.context_model = context_model
         self.action_encoder = action_encoder
+        self.transition_head = transition_head
         self.reward_head = reward_head
         self.done_head = done_head
         self.projector = projector or nn.Identity()
-        self.pred_proj = pred_proj or nn.Identity()
+        self.transition_projector = transition_projector or nn.Identity()
 
         self.target_encoder = copy.deepcopy(self.encoder)
         self.target_projector = copy.deepcopy(self.projector)
@@ -156,19 +159,29 @@ class LeWM(nn.Module):
         """Encode integer Atari actions as embedding sequences."""
         return self.action_encoder(actions)                                             # (b, t) -> (b, t, z)
 
-    def predict(self, emb, act_emb):
-        """Predict latent embeddings from state and action histories.
+    def compute_context(self, emb, act_emb):
+        """Compute context states from aligned historical latent/action pairs.
 
         Args:
-            emb: Latent state history.
-            act_emb: Action embeddings aligned with the latent history.
+            emb: Latent history ending at ``z_{t-1}``.
+            act_emb: Action history ending at ``a_{t-1}``.
 
         Returns:
-            Predicted latent embeddings.
+            Context states whose final element is ``h_t``. No current ``z_t`` is
+            included in this computation.
         """
-        preds = self.predictor(emb, act_emb)                                            # (b, t, z), (b, t, z) -> (b, t, z)
-        preds = self.pred_proj(rearrange(preds, "b t d -> (b t) d"))                    # (b, t, z) -> (bt, z) -> (bt, z)
-        return rearrange(preds, "(b t) d -> b t d", b=emb.size(0))                      # (bt, z) -> (b, t, z)
+        return self.context_model(emb, act_emb)                                        # (b, t, z), (b, t, z) -> (b, t, z)
+
+    def predict_next(self, emb, act_emb, context):
+        """Predict ``z_{t+1}`` from ``z_t``, ``a_t``, and prior context ``h_t``."""
+        if emb.shape != act_emb.shape or emb.shape != context.shape:
+            raise ValueError("Latent, action, and context tensors must be aligned")
+        transition = torch.cat([emb, act_emb, context], dim=-1)
+        next_emb = self.transition_head(transition)                                    # (b, t, 3z) -> (b, t, z)
+        next_emb = self.transition_projector(
+            rearrange(next_emb, "b t d -> (b t) d")
+        )
+        return rearrange(next_emb, "(b t) d -> b t d", b=emb.size(0))
 
     def predict_reward(self, emb, act_emb, next_emb):
         """Predict reward-distribution logits for latent transitions.
@@ -203,20 +216,21 @@ class LeWM(nn.Module):
         transition = torch.cat([emb, act_emb, next_emb], dim=-1)
         return self.done_head(transition)                                               # (b, t, 3z) -> (b, t, 2)
 
-    def transition(self, emb, act_emb):
+    def transition(self, emb, act_emb, context):
         """Predict the next latent state, reward logits, and termination logits.
 
         Args:
-            emb: Latent-state history.
-            act_emb: Encoded action history aligned with ``emb``.
+            emb: Current latent state ``z_t``.
+            act_emb: Current encoded action ``a_t``.
+            context: Historical context ``h_t`` computed through timestep ``t - 1``.
 
         Returns:
             A tuple of next-state embeddings, reward logits, and termination logits.
         """
-        nxt_emb = self.predict(emb, act_emb)[:, -1, :].unsqueeze(1)                     # (b, t, z), (b, t, z) -> (b, z) -> (b, 1, z)
+        nxt_emb = self.predict_next(emb, act_emb, context)
         
-        current_emb = emb[:, -1:, :].detach()
-        current_act_emb = act_emb[:, -1:, :].detach()
+        current_emb = emb.detach()
+        current_act_emb = act_emb.detach()
 
         next_emb = nxt_emb.detach()
         nxt_rew = self.predict_reward(
@@ -228,72 +242,48 @@ class LeWM(nn.Module):
         
         return nxt_emb, nxt_rew, nxt_don
     
-    def predicted_sequence(self, emb, act_emb, history_size: int = 3):
-        """Predict latent states using bounded autoregressive histories.
+    def context_sequence(self, emb, act_emb, history_size: int = 3):
+        """Compute per-timestep contexts using bounded historical windows.
 
         Args:
-            emb: Sequence of latent state embeddings.
-            act_emb: Sequence of aligned action embeddings.
-            history_size: Maximum number of prior steps used for prediction.
+            emb: Historical latent pairs starting at ``z_0``.
+            act_emb: Actions aligned with ``emb``.
+            history_size: Maximum number of prior state/action pairs in a context.
 
         Returns:
-            Predicted latent sequence.
+            Full-window contexts ``h_history_size, ..., h_t``. Context ``h_i``
+            ends at pair ``(z_{i-1}, a_{i-1})`` and never contains ``z_i``.
         """
         b, t, _ = emb.shape
-        pred_emb = []
+        if t < history_size:
+            raise ValueError("Sequence is shorter than history_size")
 
-        prefix_steps = min(history_size - 1, t)
-        for step in range(1, prefix_steps + 1):
-            ctx_emb = emb[:, :step, :]
-            ctx_act = act_emb[:, :step, :]
+        num_windows = t - history_size + 1
+        ctx_emb = torch.stack(
+            [
+                emb[:, step - history_size:step, :]
+                for step in range(history_size, t + 1)
+            ],
+            dim=1,
+        )
+        ctx_act = torch.stack(
+            [
+                act_emb[:, step - history_size:step, :]
+                for step in range(history_size, t + 1)
+            ],
+            dim=1,
+        )
 
-            nxt_emb = self.predict(ctx_emb, ctx_act)[:, -1:, :]
-            pred_emb.append(nxt_emb)
-
-        if t >= history_size:
-            num_windows = t - history_size + 1
-            ctx_emb = torch.stack(
-                [
-                    emb[:, step - history_size:step, :]
-                    for step in range(history_size, t + 1)
-                ],
-                dim=1,
-            )
-            ctx_act = torch.stack(
-                [
-                    act_emb[:, step - history_size:step, :]
-                    for step in range(history_size, t + 1)
-                ],
-                dim=1,
-            )
-
-            ctx_emb = rearrange(ctx_emb, "b w h d -> (b w) h d")
-            ctx_act = rearrange(ctx_act, "b w h d -> (b w) h d")
-            window_preds = self.predictor(ctx_emb, ctx_act)
-            window_preds = rearrange(
-                window_preds,
-                "(b w) h d -> b w h d",
-                b=b,
-                w=num_windows,
-            )
-
-            window_emb = []
-            for window_idx in range(num_windows):
-                projected = self.pred_proj(
-                    rearrange(window_preds[:, window_idx], "b h d -> (b h) d")
-                )
-                projected = rearrange(
-                    projected,
-                    "(b h) d -> b h d",
-                    b=b,
-                    h=history_size,
-                )
-                window_emb.append(projected[:, -1:, :])
-
-            nxt_emb = torch.cat(window_emb, dim=1)
-            pred_emb.append(nxt_emb)
-
-        return torch.cat(pred_emb, dim=1)
+        ctx_emb = rearrange(ctx_emb, "b w h d -> (b w) h d")
+        ctx_act = rearrange(ctx_act, "b w h d -> (b w) h d")
+        window_contexts = self.compute_context(ctx_emb, ctx_act)
+        window_contexts = rearrange(
+            window_contexts,
+            "(b w) h d -> b w h d",
+            b=b,
+            w=num_windows,
+        )
+        return window_contexts[:, :, -1, :]
 
     def loss(
             self,
@@ -314,9 +304,20 @@ class LeWM(nn.Module):
         emb = self.encode(observations)
         target_emb = self.encode_target(observations)
         act_emb = self.encode_action(actions)
-        pred_emb = self.predicted_sequence(emb, act_emb, history_size)
+        context = self.context_sequence(
+            emb[:, :-2, :],
+            act_emb[:, :-2, :],
+            history_size,
+        )
+        next_emb = self.predict_next(
+            emb[:, history_size:-1, :],
+            act_emb[:, history_size:-1, :],
+            context,
+        )
 
-        pred_loss = (target_emb[:, 1:, :] - pred_emb[:, :-1, :]).pow(2).mean()
+        transition_loss = (
+            target_emb[:, history_size + 1:, :] - next_emb
+        ).pow(2).mean()
         sigreg_loss = self.sigreg(emb.transpose(0, 1))
 
         pred_rew = self.predict_reward(
@@ -338,14 +339,14 @@ class LeWM(nn.Module):
         don_loss = F.cross_entropy(pred_done.transpose(1, 2), done_targets)
 
         total_loss = (
-            (loss_weights['pred_loss'] * pred_loss)
+            (loss_weights['transition_loss'] * transition_loss)
             + (loss_weights['sigreg_loss'] * sigreg_loss)
             + ((loss_weights['rew_loss'] * rew_loss))
             + (loss_weights['don_loss'] * don_loss)
         )
 
         losses = {
-            'pred_loss': pred_loss,
+            'transition_loss': transition_loss,
             'sigreg_loss': sigreg_loss,
             'rew_loss': rew_loss,
             'don_loss': don_loss,

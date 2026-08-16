@@ -21,7 +21,7 @@ history_size: 3
 # Loss weighting
 # -----------------------------------------------------------------------------
 loss_weights:
-  pred_loss: 1.0
+  transition_loss: 1.0
   sigreg_loss: 0.09
   rew_loss: 1.0
   don_loss: 1.0

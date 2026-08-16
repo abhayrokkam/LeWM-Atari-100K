@@ -115,11 +115,12 @@ def compute_lambda_returns(
     return lambda_returns
 
 class ActorCritic(nn.Module):
-    """Feed-forward actor-critic that operates directly on latent states."""
+    """Feed-forward actor-critic conditioned on latent state and history context."""
 
     def __init__(
         self,
         input_dim,
+        context_dim,
         hidden_dim,
         num_actions,
     ):
@@ -127,6 +128,7 @@ class ActorCritic(nn.Module):
 
         Args:
             input_dim: Size of each input latent state.
+            context_dim: Size of each Transformer context state.
             hidden_dim: Width of the actor and critic hidden layers.
             num_actions: Number of discrete actions produced by the actor.
         """
@@ -136,7 +138,7 @@ class ActorCritic(nn.Module):
         self.register_buffer("value_bins", torch.linspace(-20, 20, 255))
 
         self.actor_adapter = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
+            nn.Linear(input_dim + context_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim),
@@ -144,7 +146,7 @@ class ActorCritic(nn.Module):
             nn.SiLU(),
         )
         self.critic_adapter = nn.Sequential(
-            nn.Linear(input_dim, hidden_dim),
+            nn.Linear(input_dim + context_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
             nn.Linear(hidden_dim, hidden_dim),
@@ -170,20 +172,24 @@ class ActorCritic(nn.Module):
         val_logit = val_logit.float()
         return (val_logit.softmax(dim=-1) * symexp(self.value_bins)).sum(dim=-1)
 
-    def predict_act_value(self, obs):
-        """Predict action and value logits from latent observations.
+    def predict_act_value(self, obs, context):
+        """Predict action and value logits from latent observations and context.
 
         Args:
             obs: Latent observations with one, two, or three dimensions.
+            context: Historical context with the same leading dimensions as ``obs``.
 
         Returns:
             A tuple of action logits, value logits, and input features.
         """
         assert obs.ndim in (1, 2, 3)
+        if obs.shape[:-1] != context.shape[:-1]:
+            raise ValueError("Latent observations and contexts must be aligned")
 
         obs = obs.to(self.device)
+        context = context.to(self.device)
 
-        features = obs
+        features = torch.cat([obs, context], dim=-1)
         act_logit = self.actor_linear(self.actor_adapter(features))
         val_logit = self.critic_linear(self.critic_adapter(features))
 
@@ -195,6 +201,7 @@ class Agent(nn.Module):
     def __init__(
         self,
         input_dim,
+        context_dim,
         hidden_dim,
         num_envs,
         num_actions,
@@ -205,6 +212,7 @@ class Agent(nn.Module):
 
         Args:
             input_dim: Size of each latent observation.
+            context_dim: Size of each Transformer context state.
             hidden_dim: Width of the actor and critic hidden layers.
             num_envs: Number of parallel imagined environments.
             num_actions: Number of discrete actions available to the policy.
@@ -213,6 +221,7 @@ class Agent(nn.Module):
         """
         super().__init__()
         self.input_dim = input_dim
+        self.context_dim = context_dim
         self.hidden_dim = hidden_dim
         self.num_envs = num_envs
         self.rollout_steps = rollout_steps
@@ -220,6 +229,7 @@ class Agent(nn.Module):
         self.device = torch.device(device)
         self.model = ActorCritic(
             self.input_dim,
+            self.context_dim,
             self.hidden_dim,
             num_actions,
         ).to(self.device)
@@ -259,11 +269,12 @@ class Agent(nn.Module):
                     difference.mul_(1.0 - decay)
                     target_parameter.sub_(difference)
     @torch.no_grad()
-    def act(self, obs, deterministic, temperature=1.0):
-        """Select an action from latent observations.
+    def act(self, obs, context, deterministic, temperature=1.0):
+        """Select an action from latent observations and historical context.
 
         Args:
             obs: A single latent observation.
+            context: Historical context aligned with ``obs``.
             deterministic: Whether to select the highest-logit action.
             temperature: Sampling temperature used for stochastic actions.
 
@@ -272,8 +283,9 @@ class Agent(nn.Module):
         """
         if obs.ndim == 1:
             obs = obs.unsqueeze(0)
+            context = context.unsqueeze(0)
         
-        act_logit, _, _ = self.model.predict_act_value(obs)
+        act_logit, _, _ = self.model.predict_act_value(obs, context)
         if deterministic:
             action = torch.argmax(act_logit, dim=-1)
         else:
@@ -296,12 +308,13 @@ class Agent(nn.Module):
             A dictionary containing rollout tensors for policy optimization.
         """
         with torch.no_grad():
-            context = imagination_env.reset(self.num_envs)              # (b, t, z)
+            obs, context = imagination_env.reset(self.num_envs)
 
+        obs = obs.to(self.device)
         context = context.to(self.device)
-        obs = context[:, -1]
 
         all_obs = []
+        all_contexts = []
         all_actions = []
         all_rewards = []
         all_truncated = []
@@ -314,7 +327,7 @@ class Agent(nn.Module):
         alive = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
 
         for step in range(self.rollout_steps):
-            act_logit, val_logit, features = self.model.predict_act_value(obs)
+            act_logit, val_logit, features = self.model.predict_act_value(obs, context)
             val = self.model.decode_value(val_logit)
             target_val_logit = self.critic_target(features)
 
@@ -323,9 +336,10 @@ class Agent(nn.Module):
 
             action = Categorical(logits=act_logit.float()).sample()
 
-            next_obs, rew, terminated, truncated, info = imagination_env.step(action)
+            next_obs, next_context, rew, terminated, truncated, info = imagination_env.step(action)
 
             next_obs = next_obs.to(self.device)
+            next_context = next_context.to(self.device)
             rew = rew.to(self.device)
             terminated = terminated.to(self.device).bool()
             truncated = truncated.to(self.device).bool()
@@ -335,6 +349,7 @@ class Agent(nn.Module):
             alive = torch.logical_and(alive, torch.logical_not(dead))
 
             all_obs.append(obs)
+            all_contexts.append(context)
             all_actions.append(action)
             all_rewards.append(rew)
             all_truncated.append(truncated)
@@ -343,14 +358,16 @@ class Agent(nn.Module):
             all_val_bootstraps.append(None)
             all_masks.append(mask)
             obs = next_obs
+            context = next_context
 
-        _, val_bootstrap_logit, _ = self.model.predict_act_value(obs)
+        _, val_bootstrap_logit, _ = self.model.predict_act_value(obs, context)
         val_bootstrap = self.model.decode_value(val_bootstrap_logit)
 
         all_val_bootstraps[-1] = val_bootstrap.detach().clone()
 
         return {
             "obs": torch.stack(all_obs, dim=1),
+            "context": torch.stack(all_contexts, dim=1),
             "actions": torch.stack(all_actions, dim=1),
             "rewards": torch.stack(all_rewards, dim=1),
             "truncated": torch.stack(all_truncated, dim=1),
@@ -381,7 +398,10 @@ class Agent(nn.Module):
         rewards = rollout["rewards"]
         truncated = rollout["truncated"]
         terminated = rollout["terminated"]
-        act_logits, val_logits, _ = self.model.predict_act_value(rollout["obs"])
+        act_logits, val_logits, _ = self.model.predict_act_value(
+            rollout["obs"],
+            rollout["context"],
+        )
         act_logits = act_logits.float()
         val_logits = val_logits.float()
         vals = self.model.decode_value(val_logits)

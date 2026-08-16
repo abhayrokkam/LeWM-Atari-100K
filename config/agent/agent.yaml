@@ -1,6 +1,7 @@
 _target_: agent.agent.Agent
 
 input_dim: ${embed_dim}
+context_dim: ${embed_dim}
 hidden_dim: ${embed_dim}
 num_envs: 2560
 rollout_steps: 6

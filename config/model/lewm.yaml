@@ -19,9 +19,9 @@ encoder:
   attention_probs_dropout_prob: 0.0
   hidden_act: gelu
 
-predictor:
-  _target_: lewm.modules.ARPredictor
-  num_frames: ${history_size}
+context_model:
+  _target_: lewm.modules.ContextModel
+  history_size: ${history_size}
   input_dim: ${embed_dim}
   hidden_dim: ${embed_dim}
   output_dim: ${embed_dim}
@@ -36,6 +36,12 @@ action_encoder:
   _target_: lewm.modules.Embedder
   num_actions: ???
   emb_dim: ${embed_dim}
+
+transition_head:
+  _target_: lewm.modules.TransitionHead
+  input_dim: ${eval:${embed_dim} * 3}
+  output_dim: ${embed_dim}
+  hidden_dim: ${embed_dim}
 
 reward_head:
   _target_: lewm.modules.TransitionHead
@@ -58,7 +64,7 @@ projector:
     _target_: torch.nn.BatchNorm1d
     _partial_: true
 
-pred_proj:
+transition_projector:
   _target_: lewm.modules.MLP
   input_dim: ${embed_dim}
   output_dim: ${embed_dim}

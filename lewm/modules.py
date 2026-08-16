@@ -292,7 +292,7 @@ class Embedder(nn.Module):
 
 
 class TransitionHead(nn.Module):
-    """Predict scalar transition quantities from state/action embeddings"""
+    """Predict transition outputs from state, action, and context features."""
 
     def __init__(
         self,
@@ -361,13 +361,13 @@ class MLP(nn.Module):
         return self.net(x)
 
 
-class ARPredictor(nn.Module):
-    """Autoregressive predictor for next-step embedding prediction."""
+class ContextModel(nn.Module):
+    """Compute causal context states from latent/action history."""
 
     def __init__(
         self,
         *,
-        num_frames,
+        history_size,
         depth,
         heads,
         mlp_dim,
@@ -378,10 +378,10 @@ class ARPredictor(nn.Module):
         dropout=0.0,
         emb_dropout=0.0,
     ):
-        """Initialize the autoregressive embedding predictor.
+        """Initialize the causal Transformer context model.
 
         Args:
-            num_frames: Maximum supported sequence length.
+            history_size: Maximum number of historical state/action pairs.
             depth: Number of conditional Transformer blocks.
             heads: Number of attention heads per block.
             mlp_dim: Hidden dimension of each feed-forward network.
@@ -393,7 +393,8 @@ class ARPredictor(nn.Module):
             emb_dropout: Input embedding dropout probability.
         """
         super().__init__()
-        self.pos_embedding = nn.Parameter(torch.randn(1, num_frames, input_dim))
+        self.history_size = history_size
+        self.pos_embedding = nn.Parameter(torch.randn(1, history_size, input_dim))
         self.dropout = nn.Dropout(emb_dropout)
         self.transformer = Transformer(
             input_dim,
@@ -408,16 +409,23 @@ class ARPredictor(nn.Module):
         )
 
     def forward(self, x, c):
-        """Predict embeddings conditioned on action embeddings.
+        """Compute context after each historical state/action pair.
 
         Args:
-            x: Input embeddings with shape ``(batch, time, dimension)``.
-            c: Action conditioning with matching batch and time dimensions.
+            x: Historical latent embeddings with shape ``(batch, time, dimension)``.
+            c: Historical action embeddings aligned with ``x``.
 
         Returns:
-            Predicted embedding sequence.
+            Context states where output position ``i`` contains information through
+            ``(x_i, c_i)`` and therefore represents context for timestep ``i + 1``.
         """
         T = x.size(1)
+        if x.shape != c.shape:
+            raise ValueError("Latent and action histories must have matching shapes")
+        if T < 1 or T > self.history_size:
+            raise ValueError(
+                f"Context length must be between 1 and {self.history_size}, got {T}"
+            )
         x = x + self.pos_embedding[:, :T]
         x = self.dropout(x)
         x = self.transformer(x, c)

@@ -12,7 +12,7 @@ import stable_pretraining
 from atari.preprocess import normalize_obs
 
 GAMES = [
-    "pong", "boxing", "breakout", "gopher",
+    "pong", "boxing", "gopher",
 ]
 
 @hydra.main(version_base=None, config_path='./config', config_name='config')
@@ -98,6 +98,8 @@ def run(cfg):
         next_episode_idx = num_envs
         episode_returns = np.zeros(num_envs, dtype=np.float64)
         episode_lengths = np.zeros(num_envs, dtype=np.int64)
+        embedding_histories = [[] for _ in range(num_envs)]
+        action_histories = [[] for _ in range(num_envs)]
 
         try:
             with torch.random.fork_rng():
@@ -116,7 +118,28 @@ def run(cfg):
                         enabled=(cfg.trainer.precision == 'bf16-mixed'),
                     ):
                         emb = world_model.encode(obs_tensor).squeeze(1)
-                        action_logits, _, _ = agent.model.predict_act_value(emb)
+                        context = torch.zeros_like(emb)
+                        for env_idx in range(num_envs):
+                            if (
+                                episode_ids[env_idx] < 0
+                                or len(embedding_histories[env_idx]) < cfg.history_size
+                            ):
+                                continue
+                            history_emb = torch.stack(
+                                embedding_histories[env_idx],
+                                dim=0,
+                            ).unsqueeze(0)
+                            history_actions = torch.as_tensor(
+                                action_histories[env_idx],
+                                dtype=torch.long,
+                                device=cfg.device,
+                            ).unsqueeze(0)
+                            history_act_emb = world_model.encode_action(history_actions)
+                            context[env_idx] = world_model.compute_context(
+                                history_emb,
+                                history_act_emb,
+                            )[0, -1]
+                        action_logits, _, _ = agent.model.predict_act_value(emb, context)
                         actions = torch.distributions.Categorical(
                             logits=(
                                 action_logits.float()
@@ -144,6 +167,18 @@ def run(cfg):
                         | (episode_lengths >= cfg.eval.per_episode_limit)
                     )
 
+                    for env_idx in np.flatnonzero(active & ~completed):
+                        embedding_histories[env_idx].append(
+                            emb[env_idx].detach().clone()
+                        )
+                        action_histories[env_idx].append(int(actions[env_idx]))
+                        embedding_histories[env_idx] = embedding_histories[env_idx][
+                            -cfg.history_size:
+                        ]
+                        action_histories[env_idx] = action_histories[env_idx][
+                            -cfg.history_size:
+                        ]
+
                     reset_seeds = [None] * num_envs
                     for env_idx in np.flatnonzero(completed):
                         episode_idx = episode_ids[env_idx]
@@ -151,6 +186,8 @@ def run(cfg):
                         length_history[episode_idx] = episode_lengths[env_idx]
                         episode_returns[env_idx] = 0.0
                         episode_lengths[env_idx] = 0
+                        embedding_histories[env_idx] = []
+                        action_histories[env_idx] = []
 
                         if next_episode_idx < episodes:
                             episode_ids[env_idx] = next_episode_idx

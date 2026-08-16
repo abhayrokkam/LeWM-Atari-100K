@@ -18,6 +18,9 @@ def collect_real_interactions(
         num_interactions,
         is_random,
         obs,
+        context_observations,
+        context_actions,
+        history_size,
         agent,
         world_model,
         env,
@@ -31,6 +34,9 @@ def collect_real_interactions(
         num_interactions: Number of environment steps to collect.
         is_random: Whether to select uniformly random actions.
         obs: Observation from which collection should continue.
+        context_observations: Recent observations preceding ``obs``.
+        context_actions: Actions aligned with ``context_observations``.
+        history_size: Maximum number of historical pairs used for context.
         agent: Policy used for non-random action selection.
         world_model: Model used to encode observations for the policy.
         env: Atari environment to step.
@@ -39,7 +45,8 @@ def collect_real_interactions(
         precision: Mixed-precision mode used for model inference.
 
     Returns:
-        The observation from which the next collection should continue.
+        The current observation and raw state/action histories from which the next
+        collection call should continue.
     """
     agent.eval()
     world_model.eval()
@@ -59,8 +66,27 @@ def collect_real_interactions(
             ):
                 emb = world_model.encode(obs_tensor)
                 emb = emb.squeeze(1)
+                if len(context_observations) == history_size:
+                    history_obs = torch.from_numpy(
+                        np.stack(context_observations)
+                    ).unsqueeze(0).to(device)
+                    history_obs = normalize_obs(history_obs)
+                    history_emb = world_model.encode(history_obs)
+                    history_actions = torch.as_tensor(
+                        context_actions,
+                        dtype=torch.long,
+                        device=device,
+                    ).unsqueeze(0)
+                    history_act_emb = world_model.encode_action(history_actions)
+                    context = world_model.compute_context(
+                        history_emb,
+                        history_act_emb,
+                    )[:, -1]
+                else:
+                    context = torch.zeros_like(emb)
                 action = agent.act(
                     emb,
+                    context,
                     deterministic=False,
                 )
 
@@ -74,12 +100,19 @@ def collect_real_interactions(
             done,
         )
 
+        context_observations.append(np.array(obs, copy=True))
+        context_actions.append(int(action))
+        context_observations = context_observations[-history_size:]
+        context_actions = context_actions[-history_size:]
+
         obs = next_obs
         
         if terminated or truncated:
             obs, _ = env.reset()
+            context_observations = []
+            context_actions = []
 
-    return obs
+    return obs, context_observations, context_actions
 
 def train_world_model(
         world_model,
@@ -101,7 +134,7 @@ def train_world_model(
         num_steps: Number of optimizer steps to run.
         trainer_cfg: Configuration for precision and gradient clipping.
         loss_weights: Weights applied to the world-model loss terms.
-        history_size: Number of latent history steps used for prediction.
+        history_size: Number of latent/action pairs used for context.
         optimizer: Optimizer for the world-model parameters.
         device: Device used for training batches and autocasting.
         refresh_dataset: Whether to refresh the dataset before training.
@@ -275,6 +308,7 @@ def eval_agent(
         temperature,
         epsilon,
         noop_max,
+        history_size,
 ):
     """Evaluate an agent across parallel Atari environments.
 
@@ -291,6 +325,7 @@ def eval_agent(
         temperature: Temperature applied to policy logits.
         epsilon: Probability of replacing a policy action with a random action.
         noop_max: Maximum number of no-op actions during environment reset.
+        history_size: Number of prior latent/action pairs used for context.
 
     Returns:
         Aggregate reward and episode-length statistics.
@@ -318,6 +353,8 @@ def eval_agent(
     next_episode_idx = num_envs
     episode_returns = np.zeros(num_envs, dtype=np.float64)
     episode_lengths = np.zeros(num_envs, dtype=np.int64)
+    embedding_histories = [[] for _ in range(num_envs)]
+    action_histories = [[] for _ in range(num_envs)]
 
     try:
         with torch.random.fork_rng():
@@ -336,7 +373,28 @@ def eval_agent(
                     enabled=(precision == 'bf16-mixed'),
                 ):
                     emb = world_model.encode(obs_tensor).squeeze(1)
-                    action_logits, _, _ = agent.model.predict_act_value(emb)
+                    context = torch.zeros_like(emb)
+                    for env_idx in range(num_envs):
+                        if (
+                            episode_ids[env_idx] < 0
+                            or len(embedding_histories[env_idx]) < history_size
+                        ):
+                            continue
+                        history_emb = torch.stack(
+                            embedding_histories[env_idx],
+                            dim=0,
+                        ).unsqueeze(0)
+                        history_actions = torch.as_tensor(
+                            action_histories[env_idx],
+                            dtype=torch.long,
+                            device=device,
+                        ).unsqueeze(0)
+                        history_act_emb = world_model.encode_action(history_actions)
+                        context[env_idx] = world_model.compute_context(
+                            history_emb,
+                            history_act_emb,
+                        )[0, -1]
+                    action_logits, _, _ = agent.model.predict_act_value(emb, context)
                     actions = torch.distributions.Categorical(
                         logits=action_logits.float() / temperature,
                     ).sample().cpu().numpy()
@@ -358,6 +416,16 @@ def eval_agent(
                     | (episode_lengths >= per_episode_limit)
                 )
 
+                for env_idx in np.flatnonzero(active & ~completed):
+                    embedding_histories[env_idx].append(emb[env_idx].detach().clone())
+                    action_histories[env_idx].append(int(actions[env_idx]))
+                    embedding_histories[env_idx] = embedding_histories[env_idx][
+                        -history_size:
+                    ]
+                    action_histories[env_idx] = action_histories[env_idx][
+                        -history_size:
+                    ]
+
                 reset_seeds = [None] * num_envs
                 for env_idx in np.flatnonzero(completed):
                     episode_idx = episode_ids[env_idx]
@@ -365,6 +433,8 @@ def eval_agent(
                     length_history[episode_idx] = episode_lengths[env_idx]
                     episode_returns[env_idx] = 0.0
                     episode_lengths[env_idx] = 0
+                    embedding_histories[env_idx] = []
+                    action_histories[env_idx] = []
 
                     if next_episode_idx < episodes:
                         episode_ids[env_idx] = next_episode_idx
@@ -464,6 +534,8 @@ def run(cfg):
 
     # Initial Observation
     obs, _ = atari_env.reset(seed=cfg.seed)
+    context_observations = []
+    context_actions = []
 
     # Optimizer
     wm_optimizer = build_optimizer(
@@ -504,10 +576,13 @@ def run(cfg):
 
     # Warm-up
     warmup_interactions = cfg.collection_schedule.warmup_interactions
-    obs = collect_real_interactions(
+    obs, context_observations, context_actions = collect_real_interactions(
         num_interactions=warmup_interactions,
         is_random=True,
         obs=obs,
+        context_observations=context_observations,
+        context_actions=context_actions,
+        history_size=cfg.history_size,
         agent=agent,
         world_model=world_model,
         env=atari_env,
@@ -560,10 +635,13 @@ def run(cfg):
 
         # Collection
         total_collected_interactions += collection_per_epoch
-        obs = collect_real_interactions(
+        obs, context_observations, context_actions = collect_real_interactions(
             num_interactions=collection_per_epoch,
             is_random=False,
             obs=obs,
+            context_observations=context_observations,
+            context_actions=context_actions,
+            history_size=cfg.history_size,
             agent=agent,
             world_model=world_model,
             env=atari_env,
@@ -663,6 +741,7 @@ def run(cfg):
                 temperature=cfg.sanity_eval.get("temperature", 0.5),
                 epsilon=cfg.sanity_eval.get("epsilon", 0.0),
                 noop_max=cfg.sanity_eval.get("noop_max", 1),
+                history_size=cfg.history_size,
             )
             log_wandb(
                 wandb_run,
