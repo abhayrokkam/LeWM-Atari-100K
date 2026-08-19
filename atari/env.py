@@ -38,6 +38,50 @@ ATARI_100K_GAMES = {
     "up_n_down": "UpNDown",
 }
 
+class EpisodicLifeEnv(gym.Wrapper):
+    """Expose life losses as episode ends without resetting the ALE game.
+
+    A life loss is terminal to the learner, but the following 'reset'
+    advances the existing game with a no-op. Only an actual game over resets
+    the base environment.
+    """
+
+    def __init__(self, env):
+        super().__init__(env)
+        self.lives = 0
+        self.game_over = True
+
+    def _lives(self):
+        return int(self.env.unwrapped.ale.lives())
+
+    def step(self, action):
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        game_over = bool(terminated or truncated)
+        lives = self._lives()
+        life_lost = 0 < lives < self.lives
+
+        self.game_over = game_over
+        if life_lost and not game_over:
+            terminated = True
+        self.lives = lives
+
+        info = dict(info)
+        info["life_loss"] = life_lost
+        info["game_over"] = game_over
+        return obs, reward, terminated, truncated, info
+
+    def reset(self, seed=None, options=None):
+        if self.game_over:
+            obs, info = self.env.reset(seed=seed, options=options)
+        else:
+            obs, _, terminated, truncated, info = self.env.step(0)
+            if terminated or truncated:
+                obs, info = self.env.reset(seed=seed, options=options)
+
+        self.lives = self._lives()
+        self.game_over = False
+        return obs, info
+
 class AtariEnv(gym.Env):
     """Atari-100K environment with frame preprocessing and episode tracking."""
 
@@ -63,7 +107,8 @@ class AtariEnv(gym.Env):
             action_repeat: Number of frames for which each action is repeated.
             noop_max: Maximum number of no-op actions applied during reset.
             repeat_action_probability: Probability of repeating the prior action.
-            terminal_on_life_loss: Whether losing a life ends an episode.
+            terminal_on_life_loss: Whether losing a life ends a learner episode
+                while preserving the underlying ALE game.
             grayscale_obs: Whether Atari preprocessing returns grayscale frames.
             full_action_space: Whether to expose the full ALE action space.
             render_mode: Optional Gymnasium rendering mode.
@@ -97,11 +142,16 @@ class AtariEnv(gym.Env):
             noop_max=noop_max,
             frame_skip=action_repeat,
             screen_size=self.img_size[0],
-            terminal_on_life_loss=terminal_on_life_loss,
+            terminal_on_life_loss=False,
             grayscale_obs=grayscale_obs,
             scale_obs=False,
         )
-        self.env = AtariPreprocessing(base, **wrapper_kwargs)
+        preprocessed_env = AtariPreprocessing(base, **wrapper_kwargs)
+        self.env = (
+            EpisodicLifeEnv(preprocessed_env)
+            if terminal_on_life_loss
+            else preprocessed_env
+        )
         self.action_space = self.env.action_space
         self.num_actions = self.action_space.n
 
