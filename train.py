@@ -72,6 +72,7 @@ def collect_real_interactions(
             action,
             reward,
             done,
+            next_obs,
         )
 
         obs = next_obs
@@ -397,7 +398,7 @@ def eval_agent(
     
     return result
 
-@hydra.main(version_base=None, config_path='./config', config_name='config')
+@hydra.main(version_base=None, config_path='./config', config_name='dummy')
 def run(cfg):
     """Run the configured data collection and training pipeline.
 

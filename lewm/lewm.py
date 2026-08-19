@@ -250,10 +250,10 @@ class LeWM(nn.Module):
         """Compute all world-model training losses.
 
         Args:
-            observations: Batch of preprocessed observation sequences.
-            actions: Batch of discrete action sequences.
-            rewards: Reward tensor with batch and time dimensions.
-            dones: Termination tensor with batch and time dimensions.
+            observations: Batch of preprocessed observation sequences (t+1).
+            actions: Batch of discrete action sequences (t).
+            rewards: Reward tensor with batch and time dimensions (t).
+            dones: Termination tensor with batch and time dimensions (t).
             loss_weights: Mapping of loss names to scalar weights.
             history_size: Maximum latent history used for prediction.
 
@@ -262,29 +262,29 @@ class LeWM(nn.Module):
         """
         emb = self.encode(observations)
         act_emb = self.encode_action(actions)
-        pred_emb = self.predicted_sequence(emb, act_emb, history_size)
+        pred_emb = self.predicted_sequence(emb[:, :-1, :], act_emb, history_size)
 
         emb_detached = emb.detach()
         act_emb_detached = act_emb.detach()
 
         pred_loss = (
-            emb[:, 1:, :] - pred_emb[:, :-1, :]
+            emb[:, 1:, :] - pred_emb
         ).pow(2).mean()
         sigreg_loss = self.sigreg(emb.transpose(0, 1))
 
         pred_rew = self.predict_reward(
             emb_detached[:, :-1, :],
-            act_emb_detached[:, :-1, :],
+            act_emb_detached,
             emb_detached[:, 1:, :],
         )
-        reward_targets = two_hot(symlog(detach_clone(rewards[:, :-1])), self.reward_bins)
+        reward_targets = two_hot(symlog(detach_clone(rewards)), self.reward_bins)
 
         pred_done = self.predict_done(
             emb_detached[:, :-1, :],
-            act_emb_detached[:, :-1, :],
+            act_emb_detached,
             emb_detached[:, 1:, :],
         )
-        done_targets = detach_clone(dones[:, :-1]).long()
+        done_targets = detach_clone(dones).long()
 
         reward_log_probs = F.log_softmax(pred_rew.float(), dim=-1)
         rew_loss = -(reward_targets * reward_log_probs).sum(dim=-1).mean()

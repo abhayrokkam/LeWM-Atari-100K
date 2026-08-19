@@ -76,8 +76,10 @@ class Replay:
         self._flushed_steps = 0
         self._episode_lengths = []
         self._episode_offsets = []
+        self._episode_end_obs = []
         self._current_episode_idx = None
         self._need_new_episode = True
+        self._last_next_obs = None
 
         if mode in {"a", "r"} and self.file["action"].shape[0] > 0:
             self._restore()
@@ -87,11 +89,22 @@ class Replay:
         if "obs" in self.file:
             if self.file["obs"].dtype != np.dtype("uint8"):
                 raise ValueError("Existing replay observations must use uint8 storage")
+            if "next_obs" not in self.file:
+                raise ValueError(
+                    "Existing replay is missing next_obs. Terminal observations cannot be reconstructed; create a new replay snapshot."
+                )
             return
 
         maxshape = (None,)
         self.file.create_dataset(
             "obs",
+            shape=(0, *self.obs_shape),
+            maxshape=(None, *self.obs_shape),
+            dtype="uint8",
+            chunks=(min(32, self.capacity), *self.obs_shape),
+        )
+        self.file.create_dataset(
+            "next_obs",
             shape=(0, *self.obs_shape),
             maxshape=(None, *self.obs_shape),
             dtype="uint8",
@@ -162,7 +175,20 @@ class Replay:
         self._flushed_steps = total_steps
         self._episode_lengths = self.file["ep_len"][:].astype(np.int64).tolist()
         self._episode_offsets = self.file["ep_offset"][:].astype(np.int64).tolist()
+        self._episode_end_obs = [None] * len(self._episode_lengths)
         self.metadata = json.loads(self.file.attrs.get("metadata_json", "{}"))
+
+        self._last_next_obs = torch.from_numpy(
+            np.asarray(self.file["next_obs"][total_steps - 1])
+        ).to(self.device)
+        for episode_idx, (offset, length) in enumerate(
+            zip(self._episode_offsets, self._episode_lengths)
+        ):
+            final_step = offset + length - 1
+            if length > 0 and bool(self.file["done"][final_step]):
+                self._episode_end_obs[episode_idx] = torch.from_numpy(
+                    np.asarray(self.file["next_obs"][final_step])
+                ).to(self.device)
 
         if total_steps > 0 and not bool(self.done[total_steps - 1]):
             self._current_episode_idx = len(self._episode_lengths) - 1
@@ -197,10 +223,11 @@ class Replay:
         """Initialize bookkeeping for a newly appended episode."""
         self._episode_offsets.append(self._total_steps)
         self._episode_lengths.append(0)
+        self._episode_end_obs.append(None)
         self._current_episode_idx = len(self._episode_lengths) - 1
         self._need_new_episode = False
 
-    def append(self, obs, action, reward, done):
+    def append(self, obs, action, reward, done, next_obs):
         """Append one environment transition to the replay.
 
         Args:
@@ -208,6 +235,7 @@ class Replay:
             action: Discrete action taken from the observation.
             reward: Reward received for the transition.
             done: Whether the transition ends its episode.
+            next_obs: Observation reached by the transition, before any reset.
 
         Raises:
             ValueError: If the action cannot be stored as an unsigned byte.
@@ -227,6 +255,11 @@ class Replay:
         step_idx = self._episode_lengths[episode_idx]
 
         self.obs[idx].copy_(torch.as_tensor(obs, dtype=torch.uint8, device=self.device))
+        next_obs = torch.as_tensor(
+            next_obs,
+            dtype=torch.uint8,
+            device=self.device,
+        )
         self.action[idx] = action
         self.reward[idx] = float(reward)
         self.done[idx] = bool(done)
@@ -235,10 +268,53 @@ class Replay:
 
         self._episode_lengths[episode_idx] = step_idx + 1
         self._total_steps += 1
+        self._last_next_obs = next_obs.clone()
 
         if done:
+            self._episode_end_obs[episode_idx] = next_obs.clone()
             self._current_episode_idx = None
             self._need_new_episode = True
+
+    def next_observation(self, steps):
+        """Return the true post-transition observation for global steps.
+
+        Non-terminal transitions share storage with the next replay row. Episode
+        endpoints are kept separately so terminal observations are never
+        replaced by the following reset observation.
+        """
+        steps = torch.as_tensor(steps, dtype=torch.long, device=self.device)
+        original_shape = steps.shape
+        flat_steps = steps.reshape(-1)
+        oldest_step = max(0, self._total_steps - self.capacity)
+        if (
+            torch.any(flat_steps < oldest_step)
+            or torch.any(flat_steps >= self._total_steps)
+        ):
+            raise IndexError("Requested transition is not available in replay")
+
+        next_indices = (flat_steps + 1) % self.capacity
+        result = self.obs.index_select(0, next_indices).clone()
+
+        latest_mask = flat_steps == self._total_steps - 1
+        if torch.any(latest_mask):
+            if self._last_next_obs is None:
+                raise RuntimeError("Latest transition has no next observation")
+            result[latest_mask] = self._last_next_obs
+
+        replay_indices = flat_steps % self.capacity
+        done_mask = self.done.index_select(0, replay_indices)
+        if torch.any(done_mask):
+            episode_indices = self.episode_idx.index_select(0, replay_indices)
+            for position in torch.nonzero(done_mask, as_tuple=False).flatten().tolist():
+                episode_idx = int(episode_indices[position])
+                endpoint = self._episode_end_obs[episode_idx]
+                if endpoint is None:
+                    raise RuntimeError(
+                        f"Episode {episode_idx} has no terminal observation"
+                    )
+                result[position] = endpoint
+
+        return result.reshape(*original_shape, *self.obs_shape)
 
     def flush(self):
         """Persist all transitions and episode metadata not yet on disk."""
@@ -254,6 +330,12 @@ class Replay:
             dataset.resize((end, *dataset.shape[1:]))
             value = getattr(self, name).index_select(0, indices).cpu().numpy()
             dataset[start:end] = value
+
+        next_obs = self.next_observation(
+            torch.arange(start, end, device=self.device)
+        ).cpu().numpy()
+        self.file["next_obs"].resize((end, *self.obs_shape))
+        self.file["next_obs"][start:end] = next_obs
 
         self._flushed_steps = end
 
@@ -295,7 +377,8 @@ class ReplaySequenceDataset(Dataset):
 
         Args:
             replay: In-memory replay from which sequences are sampled.
-            seq_len: Number of consecutive transitions per sequence.
+            seq_len: Number of consecutive transitions per sequence. Full
+                training samples contain one additional endpoint observation.
             batch_size: Default number of sequences per training batch.
             num_batches: Number of sampled batches exposed by the dataset.
             allow_cross_episode: Whether sampled sequences may span episodes.
@@ -432,12 +515,14 @@ class ReplaySequenceDataset(Dataset):
 
         return starts
 
-    def _get_batch(self, starts, seq_len):
+    def _get_batch(self, starts, seq_len, include_next_obs=False):
         """Gather replay sequences from global start positions.
 
         Args:
             starts: Global step indices at which sequences begin.
             seq_len: Number of consecutive transitions per sequence.
+            include_next_obs: Append the final transition's next observation to
+                the observation sequence.
 
         Returns:
             A mapping from configured replay keys to batched tensors.
@@ -447,14 +532,26 @@ class ReplaySequenceDataset(Dataset):
         """
         if len(starts) == 0:
             raise RuntimeError("Replay does not contain a complete sequence yet")
+        if include_next_obs and self.allow_cross_episode:
+            raise ValueError(
+                "T+1 observation batches cannot cross episode boundaries"
+            )
 
         starts = torch.as_tensor(starts, dtype=torch.long, device=self.replay.device)
         offsets = torch.arange(seq_len, device=self.replay.device)
         indices = (starts.unsqueeze(1) + offsets) % self.replay.capacity
-        return {
+        batch = {
             key: getattr(self.replay, key)[indices]
             for key in self.keys
         }
+        if include_next_obs and "obs" in batch:
+            endpoint_steps = starts + seq_len - 1
+            endpoint_obs = self.replay.next_observation(endpoint_steps)
+            batch["obs"] = torch.cat(
+                (batch["obs"], endpoint_obs.unsqueeze(1)),
+                dim=1,
+            )
+        return batch
 
     def __len__(self):
         """Return the number of sampled sequences in the dataset."""
@@ -465,12 +562,17 @@ class ReplaySequenceDataset(Dataset):
         batch = self._get_batch(
             np.asarray([self.chosen_starts[idx]], dtype=np.int64),
             self.seq_len,
+            include_next_obs=True,
         )
         return {key: value[0] for key, value in batch.items()}
 
     def sample_batch(self, count):
         """Sample a fresh batch of full-length replay sequences."""
-        return self._get_batch(self._sample_starts(count), self.seq_len)
+        return self._get_batch(
+            self._sample_starts(count),
+            self.seq_len,
+            include_next_obs=True,
+        )
 
     def sample_context(self, count, history_size):
         """Sample random history windows from replay sequences.
