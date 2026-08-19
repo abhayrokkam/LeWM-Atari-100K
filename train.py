@@ -398,7 +398,7 @@ def eval_agent(
     
     return result
 
-@hydra.main(version_base=None, config_path='./config', config_name='dummy')
+@hydra.main(version_base=None, config_path='./config', config_name='config')
 def run(cfg):
     """Run the configured data collection and training pipeline.
 
