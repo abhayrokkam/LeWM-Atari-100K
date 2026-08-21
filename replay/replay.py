@@ -442,7 +442,7 @@ class ReplaySequenceDataset(Dataset):
             return (), np.array([], dtype=np.float64)
 
         episode_groups = np.array_split(np.arange(self.num_episodes), 4)
-        group_weights = (0.1, 0.1, 0.1, 0.7)
+        group_weights = (0.1, 0.2, 0.2, 0.5)
         valid_groups = []
         valid_group_weights = []
 

@@ -22,7 +22,7 @@ history_size: 3
 # -----------------------------------------------------------------------------
 loss_weights:
   pred_loss: 1.0
-  sigreg_loss: 0.09
+  sigreg_loss: 0.3
   rew_loss: 1.0
   don_loss: 1.0
 
@@ -45,7 +45,7 @@ trainer:
   optimizer:
     type: AdamW
     lr: 5e-5
-    weight_decay: 0.0
+    weight_decay: 1e-3
 
 sanity_eval:
   every_x_epoch: 2500
@@ -62,7 +62,7 @@ collection_schedule:
   collection_per_epoch: 2
 
 wm_schedule:
-  warmup_steps: 7_500
+  warmup_steps: 5_000
   steps_per_epoch: 1
 
   refresh_dataset_every: 100 # obs collection
