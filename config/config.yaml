@@ -44,7 +44,8 @@ trainer:
 
   optimizer:
     type: AdamW
-    lr: 5e-5
+    lr: 1e-4
+    encoder_lr_fraction: 0.3
     weight_decay: 1e-3
 
 sanity_eval:

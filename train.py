@@ -466,8 +466,24 @@ def run(cfg):
     obs, _ = atari_env.reset(seed=cfg.seed)
 
     # Optimizer
+    encoder_parameters = list(world_model.encoder.parameters())
+    encoder_parameter_ids = {
+        id(parameter)
+        for parameter in encoder_parameters
+    }
+    base_parameters = [
+        parameter
+        for parameter in world_model.parameters()
+        if id(parameter) not in encoder_parameter_ids
+    ]
     wm_optimizer = build_optimizer(
-        world_model.parameters(),
+        [
+            {
+                "params": encoder_parameters,
+                "lr": cfg.trainer.optimizer.lr * cfg.trainer.optimizer.encoder_lr_fraction,
+            },
+            {"params": base_parameters},
+        ],
         cfg.trainer.optimizer,
     )
     actor_parameters = (
