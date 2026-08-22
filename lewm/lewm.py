@@ -79,20 +79,24 @@ class LeWM(nn.Module):
         self.register_buffer("reward_bins", reward_bins)
         self.register_buffer("reward_bins_linear", symexp(reward_bins))
 
-    def encode(self, pixels):
+    def encode(self, pixels, encoder=None, projector=None):
         """Encode preprocessed Atari frames into latent sequences.
 
         Args:
             pixels: Frame tensor with batch, time, channel, height, and width axes.
+            encoder: Optional encoder snapshot used instead of the online encoder.
+            projector: Optional matching projector snapshot.
 
         Returns:
             Encoded frame embeddings with batch and time axes restored.
         """
         b = pixels.size(0)
+        encoder = self.encoder if encoder is None else encoder
+        projector = self.projector if projector is None else projector
         flattened = rearrange(pixels, "b t c h w -> (b t) c h w")                       # (b, t, c, h, w) -> (bt, c, h, w)
-        output = self.encoder(flattened, interpolate_pos_encoding=True)                 # (bt, c, h, w) -> (bt, tokens, z)
+        output = encoder(flattened, interpolate_pos_encoding=True)                      # (bt, c, h, w) -> (bt, tokens, z)
         emb = output.last_hidden_state[:, 0]                                            # (bt, tokens, d) -> (bt, z)
-        emb = self.projector(emb)                                                       # (bt, z) -> (bt, z)
+        emb = projector(emb)                                                           # (bt, z) -> (bt, z)
         return rearrange(emb, "(b t) d -> b t d", b=b)                                  # (bt, z) -> (b, t, z)
 
     def encode_action(self, actions):
@@ -246,6 +250,7 @@ class LeWM(nn.Module):
             dones,
             loss_weights,
             history_size = 3,
+            return_embeddings = False,
     ):
         """Compute all world-model training losses.
 
@@ -256,9 +261,11 @@ class LeWM(nn.Module):
             dones: Termination tensor with batch and time dimensions (t).
             loss_weights: Mapping of loss names to scalar weights.
             history_size: Maximum latent history used for prediction.
+            return_embeddings: Whether to also return detached encoded observations.
 
         Returns:
-            A dictionary containing each loss term and their weighted total.
+            A dictionary containing each loss term, optionally paired with the
+            detached encoded observations.
         """
         emb = self.encode(observations)
         act_emb = self.encode_action(actions)
@@ -306,4 +313,6 @@ class LeWM(nn.Module):
             'total_loss': total_loss
         }
 
+        if return_embeddings:
+            return losses, emb.detach()
         return losses

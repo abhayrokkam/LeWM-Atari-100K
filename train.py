@@ -1,3 +1,4 @@
+import copy
 from functools import partial
 from pathlib import Path
 import hydra
@@ -45,6 +46,19 @@ def collect_real_interactions(
     world_model.eval()
     device_type = torch.device(device).type
     amp_enabled = precision == 'bf16-mixed'
+    recurrent_state = agent.model.initial_state(1)
+
+    if not is_random:
+        burn_in_obs = writer.get_recent_observations(agent.burn_in_length)
+        if burn_in_obs.size(0) > 0:
+            burn_in_obs = normalize_obs(burn_in_obs.unsqueeze(0).to(device))
+            with torch.autocast(
+                device_type=device_type,
+                dtype=torch.bfloat16,
+                enabled=amp_enabled,
+            ):
+                burn_in_emb = world_model.encode(burn_in_obs)
+                recurrent_state = agent.model.burn_in(burn_in_emb, recurrent_state)
 
     for _ in range(num_interactions):
         if is_random:
@@ -59,8 +73,9 @@ def collect_real_interactions(
             ):
                 emb = world_model.encode(obs_tensor)
                 emb = emb.squeeze(1)
-                action = agent.act(
+                action, recurrent_state = agent.act(
                     emb,
+                    recurrent_state,
                     deterministic=False,
                 )
 
@@ -79,6 +94,7 @@ def collect_real_interactions(
         
         if terminated or truncated:
             obs, _ = env.reset()
+            recurrent_state = agent.model.initial_state(1)
 
     return obs
 
@@ -109,7 +125,7 @@ def train_world_model(
         track_metrics: Whether to aggregate and return loss metrics.
 
     Returns:
-        Mean loss metrics, or an empty dictionary when tracking is disabled.
+        Loss metrics and burn-in data from the final world-model batch.
     """
     if refresh_dataset:
         dataset.refresh()
@@ -118,8 +134,9 @@ def train_world_model(
 
     global_loss_tracker = None
     num_total_batches = 0
+    burn_in_data = None
 
-    for _ in range(num_steps):
+    for step in range(num_steps):
         batch = dataset.sample_batch(dataset.batch_size)
         observations = normalize_obs(batch['obs'].to(device, non_blocking=True))
         actions = batch['action'].to(device, non_blocking=True).long()
@@ -133,13 +150,14 @@ def train_world_model(
             dtype=torch.bfloat16,
             enabled=(trainer_cfg.precision == 'bf16-mixed')
         ):
-            losses = world_model.loss(
+            losses, embeddings = world_model.loss(
                 observations,
                 actions,
                 rewards,
                 dones,
                 loss_weights,
                 history_size,
+                return_embeddings=True,
             )
             total_loss = losses['total_loss']
         
@@ -148,6 +166,14 @@ def train_world_model(
         clip_val = trainer_cfg.gradient_clip_val
         if clip_val is not None and clip_val > 0:
             torch.nn.utils.clip_grad_norm_(world_model.parameters(), clip_val)
+
+        if step == num_steps - 1:
+            burn_in_data = {
+                "embeddings": embeddings.detach().clone(),
+                "actions": actions.detach().clone(),
+                "encoder": copy.deepcopy(world_model.encoder).requires_grad_(False),
+                "projector": copy.deepcopy(world_model.projector).requires_grad_(False),
+            }
 
         optimizer.step()
 
@@ -168,13 +194,14 @@ def train_world_model(
         
         num_total_batches += 1
     
-    if not track_metrics:
-        return {}
+    metrics = {}
+    if track_metrics:
+        metrics = {
+            name: float((value / num_total_batches).cpu())
+            for name, value in global_loss_tracker.items()
+        }
 
-    return {
-        name: float((value / num_total_batches).cpu())
-        for name, value in global_loss_tracker.items()
-    }
+    return metrics, burn_in_data
 
 def train_agent(
         agent,
@@ -182,6 +209,7 @@ def train_agent(
         critic_optimizer,
         trainer_cfg,
         imagination_env,
+        burn_in_data,
         track_metrics=True,
 ):
     """Train the actor and critic on imagined rollouts.
@@ -192,6 +220,7 @@ def train_agent(
         critic_optimizer: Optimizer for the critic parameters.
         trainer_cfg: Agent-training configuration.
         imagination_env: Environment backed by the world model.
+        burn_in_data: Cached world-model contexts and their encoder snapshot.
         track_metrics: Whether to aggregate and return training metrics.
 
     Returns:
@@ -209,7 +238,7 @@ def train_agent(
             dtype=torch.bfloat16,
             enabled=(trainer_cfg.precision == 'bf16-mixed'),
         ):
-            rollout = agent.imagine(imagination_env)
+            rollout = agent.imagine(imagination_env, burn_in_data)
             actor_loss, critic_loss, metrics = agent.loss(rollout, trainer_cfg)
 
         actor_optimizer.zero_grad()
@@ -219,6 +248,7 @@ def train_agent(
         if clip_val is not None and clip_val > 0:
             actor_parameters = (
                 list(agent.model.actor_adapter.parameters())
+                + list(agent.model.actor_lstm.parameters())
                 + list(agent.model.actor_linear.parameters())
             )
             actor_grad_norm = torch.nn.utils.clip_grad_norm_(actor_parameters, clip_val)
@@ -230,6 +260,7 @@ def train_agent(
         if clip_val is not None and clip_val > 0:
             critic_parameters = (
                 list(agent.model.critic_adapter.parameters())
+                + list(agent.model.critic_lstm.parameters())
                 + list(agent.model.critic_linear.parameters())
             )
             critic_grad_norm = torch.nn.utils.clip_grad_norm_(critic_parameters, clip_val)
@@ -325,6 +356,7 @@ def eval_agent(
             obs, _ = eval_env.reset(
                 seed=[int(seed + episode_idx) for episode_idx in episode_ids]
             )
+            recurrent_state = agent.model.initial_state(num_envs)
 
             while np.any(episode_ids >= 0):
                 obs_tensor = torch.from_numpy(obs).unsqueeze(1).to(device)
@@ -336,7 +368,10 @@ def eval_agent(
                     enabled=(precision == 'bf16-mixed'),
                 ):
                     emb = world_model.encode(obs_tensor).squeeze(1)
-                    action_logits, _, _ = agent.model.predict_act_value(emb)
+                    action_logits, _, recurrent_state = agent.model.predict_act_value(
+                        emb,
+                        recurrent_state,
+                    )
                     actions = torch.distributions.Categorical(
                         logits=action_logits.float() / temperature,
                     ).sample().cpu().numpy()
@@ -378,6 +413,10 @@ def eval_agent(
 
                 reset_mask = terminated | truncated | completed
                 if np.any(reset_mask):
+                    recurrent_state = agent.model.reset_state(
+                        recurrent_state,
+                        torch.as_tensor(reset_mask, device=agent.model.device),
+                    )
                     obs, _ = eval_env.reset(
                         seed=reset_seeds,
                         options={"reset_mask": reset_mask.astype(np.bool_)},
@@ -488,10 +527,12 @@ def run(cfg):
     )
     actor_parameters = (
         list(agent.model.actor_adapter.parameters())
+        + list(agent.model.actor_lstm.parameters())
         + list(agent.model.actor_linear.parameters())
     )
     critic_parameters = (
         list(agent.model.critic_adapter.parameters())
+        + list(agent.model.critic_lstm.parameters())
         + list(agent.model.critic_linear.parameters())
     )
     agent_actor_optimizer = build_optimizer(
@@ -532,7 +573,7 @@ def run(cfg):
     print("warm-up collection complete. size: ", replay_writer.size)
 
     replay_writer.flush()
-    wm_losses = train_world_model(
+    wm_losses, burn_in_data = train_world_model(
         world_model=world_model,
         dataset=dataset,
         num_steps=cfg.wm_schedule.warmup_steps,
@@ -542,6 +583,7 @@ def run(cfg):
         optimizer=wm_optimizer,
         device=cfg.device,
     )
+    del burn_in_data
 
     log_wandb(
         wandb_run,
@@ -599,7 +641,7 @@ def run(cfg):
         if refresh_dataset:
             replay_writer.flush()
 
-        wm_losses = train_world_model(
+        wm_losses, burn_in_data = train_world_model(
             world_model=world_model,
             dataset=dataset,
             num_steps=cfg.wm_schedule.steps_per_epoch,
@@ -638,8 +680,10 @@ def run(cfg):
             critic_optimizer=agent_critic_optimizer,
             trainer_cfg=cfg.agent_trainer,
             imagination_env=imagination_env,
+            burn_in_data=burn_in_data,
             track_metrics=should_log,
         )
+        del burn_in_data
 
         if should_log:
             log_wandb(

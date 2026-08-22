@@ -115,7 +115,7 @@ def compute_lambda_returns(
     return lambda_returns
 
 class ActorCritic(nn.Module):
-    """Feed-forward actor-critic that operates directly on latent states."""
+    """Actor-critic with independent recurrent actor and critic paths."""
 
     def __init__(
         self,
@@ -151,6 +151,8 @@ class ActorCritic(nn.Module):
             nn.LayerNorm(hidden_dim),
             nn.SiLU(),
         )
+        self.actor_lstm = nn.LSTMCell(hidden_dim, hidden_dim)
+        self.critic_lstm = nn.LSTMCell(hidden_dim, hidden_dim)
 
         self.critic_linear = nn.Linear(hidden_dim, self.value_bins.numel())
         self.actor_linear = nn.Linear(hidden_dim, num_actions)
@@ -170,24 +172,88 @@ class ActorCritic(nn.Module):
         val_logit = val_logit.float()
         return (val_logit.softmax(dim=-1) * symexp(self.value_bins)).sum(dim=-1)
 
-    def predict_act_value(self, obs):
-        """Predict action and value logits from latent observations.
+    def initial_state(self, batch_size):
+        """Return independent zero states for actor and critic trajectories."""
+        actor_state = (
+            torch.zeros(batch_size, self.hidden_dim, device=self.device),
+            torch.zeros(batch_size, self.hidden_dim, device=self.device),
+        )
+        critic_state = (
+            torch.zeros(batch_size, self.hidden_dim, device=self.device),
+            torch.zeros(batch_size, self.hidden_dim, device=self.device),
+        )
+        return actor_state, critic_state
+
+    def reset_state(self, state, reset):
+        """Reset selected actor and critic trajectory states."""
+        keep = torch.logical_not(reset.to(self.device).bool()).unsqueeze(-1)
+        return tuple(
+            tuple(value * keep for value in recurrent_state)
+            for recurrent_state in state
+        )
+
+    def predict_act_value(self, obs, state=None):
+        """Predict logits while advancing independent recurrent states.
 
         Args:
             obs: Latent observations with one, two, or three dimensions.
+            state: Optional actor and critic ``(hx, cx)`` states.
 
         Returns:
-            A tuple of action logits, value logits, and input features.
+            Action logits, value logits, and updated actor/critic states.
         """
         assert obs.ndim in (1, 2, 3)
 
         obs = obs.to(self.device)
+        input_ndim = obs.ndim
+        if input_ndim == 1:
+            obs = obs.unsqueeze(0).unsqueeze(0)
+        elif input_ndim == 2:
+            obs = obs.unsqueeze(1)
 
-        features = obs
-        act_logit = self.actor_linear(self.actor_adapter(features))
-        val_logit = self.critic_linear(self.critic_adapter(features))
+        if state is None:
+            state = self.initial_state(obs.size(0))
 
-        return act_logit, val_logit, features
+        actor_features = self.actor_adapter(obs)
+        critic_features = self.critic_adapter(obs)
+        actor_hx, actor_cx = state[0]
+        critic_hx, critic_cx = state[1]
+        actor_outputs = []
+        critic_outputs = []
+
+        for step in range(obs.size(1)):
+            actor_hx, actor_cx = self.actor_lstm(
+                actor_features[:, step],
+                (actor_hx, actor_cx),
+            )
+            critic_hx, critic_cx = self.critic_lstm(
+                critic_features[:, step],
+                (critic_hx, critic_cx),
+            )
+            actor_outputs.append(actor_hx)
+            critic_outputs.append(critic_hx)
+
+        act_logit = self.actor_linear(torch.stack(actor_outputs, dim=1))
+        val_logit = self.critic_linear(torch.stack(critic_outputs, dim=1))
+
+        if input_ndim == 1:
+            act_logit = act_logit[0, 0]
+            val_logit = val_logit[0, 0]
+        elif input_ndim == 2:
+            act_logit = act_logit[:, 0]
+            val_logit = val_logit[:, 0]
+
+        state = (
+            (actor_hx, actor_cx),
+            (critic_hx, critic_cx),
+        )
+        return act_logit, val_logit, state
+
+    @torch.no_grad()
+    def burn_in(self, obs, state=None):
+        """Reconstruct actor and critic state without retaining gradients."""
+        _, _, state = self.predict_act_value(obs, state)
+        return state
 
 class Agent(nn.Module):
     """Train and evaluate an actor-critic policy in imagined environments."""
@@ -200,6 +266,7 @@ class Agent(nn.Module):
         num_actions,
         rollout_steps,
         device,
+        burn_in_length=5,
     ):
         """Initialize the policy, target critic, and return normalizer.
 
@@ -210,12 +277,14 @@ class Agent(nn.Module):
             num_actions: Number of discrete actions available to the policy.
             rollout_steps: Number of steps in each imagined rollout.
             device: Device on which to run the agent.
+            burn_in_length: Number of observations used to reconstruct LSTM state.
         """
         super().__init__()
         self.input_dim = input_dim
         self.hidden_dim = hidden_dim
         self.num_envs = num_envs
         self.rollout_steps = rollout_steps
+        self.burn_in_length = burn_in_length
 
         self.device = torch.device(device)
         self.model = ActorCritic(
@@ -223,10 +292,11 @@ class Agent(nn.Module):
             self.hidden_dim,
             num_actions,
         ).to(self.device)
-        self.critic_target = nn.Sequential(
+        self.critic_target = nn.ModuleList((
             copy.deepcopy(self.model.critic_adapter),
+            copy.deepcopy(self.model.critic_lstm),
             copy.deepcopy(self.model.critic_linear),
-        ).requires_grad_(False).eval()
+        )).requires_grad_(False).eval()
         self.return_norm = ReturnNorm(device=self.device)
 
     @torch.no_grad()
@@ -241,6 +311,7 @@ class Agent(nn.Module):
 
         source_modules = (
             self.model.critic_adapter,
+            self.model.critic_lstm,
             self.model.critic_linear,
         )
 
@@ -259,30 +330,31 @@ class Agent(nn.Module):
                     difference.mul_(1.0 - decay)
                     target_parameter.sub_(difference)
     @torch.no_grad()
-    def act(self, obs, deterministic, temperature=1.0):
+    def act(self, obs, state, deterministic, temperature=1.0):
         """Select an action from latent observations.
 
         Args:
             obs: A single latent observation.
+            state: Current actor and critic recurrent states.
             deterministic: Whether to select the highest-logit action.
             temperature: Sampling temperature used for stochastic actions.
 
         Returns:
-            The selected action as a Python integer.
+            The selected action and updated recurrent states.
         """
         if obs.ndim == 1:
             obs = obs.unsqueeze(0)
         
-        act_logit, _, _ = self.model.predict_act_value(obs)
+        act_logit, _, state = self.model.predict_act_value(obs, state)
         if deterministic:
             action = torch.argmax(act_logit, dim=-1)
         else:
             action = Categorical(logits=act_logit.float() / temperature).sample()
         
-        return int(action.item())
+        return int(action.item()), state
 
     @torch.no_grad()
-    def imagine(self, imagination_env):
+    def imagine(self, imagination_env, burn_in_data):
         """Collect one rollout from an imagination environment.
 
         The imagination environment does not reset internally after
@@ -291,15 +363,29 @@ class Agent(nn.Module):
 
         Args:
             imagination_env: Batched world-model environment to roll out.
+            burn_in_data: Cached world-model contexts and matching encoder copy.
 
         Returns:
             A dictionary containing rollout tensors for policy optimization.
         """
         with torch.no_grad():
-            context = imagination_env.reset(self.num_envs)              # (b, t, z)
+            context = imagination_env.reset(self.num_envs, burn_in_data)
 
         context = context.to(self.device)
         obs = context[:, -1]
+        burn_in_obs = context[:, :-1]
+        online_initial_state = self.model.burn_in(burn_in_obs)
+        online_state = online_initial_state
+
+        self.critic_target.eval()
+        target_features = self.critic_target[0](burn_in_obs)
+        target_hx = torch.zeros_like(online_initial_state[1][0])
+        target_cx = torch.zeros_like(online_initial_state[1][1])
+        for step in range(target_features.size(1)):
+            target_hx, target_cx = self.critic_target[1](
+                target_features[:, step],
+                (target_hx, target_cx),
+            )
 
         all_obs = []
         all_actions = []
@@ -310,13 +396,20 @@ class Agent(nn.Module):
         all_val_bootstraps = []
         all_masks = []
 
-        self.critic_target.eval()
         alive = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
 
         for step in range(self.rollout_steps):
-            act_logit, val_logit, features = self.model.predict_act_value(obs)
+            act_logit, val_logit, online_state = self.model.predict_act_value(
+                obs,
+                online_state,
+            )
             val = self.model.decode_value(val_logit)
-            target_val_logit = self.critic_target(features)
+            target_features = self.critic_target[0](obs)
+            target_hx, target_cx = self.critic_target[1](
+                target_features,
+                (target_hx, target_cx),
+            )
+            target_val_logit = self.critic_target[2](target_hx)
 
             if step > 0:
                 all_val_bootstraps[-1] = val.detach().clone()
@@ -344,12 +437,19 @@ class Agent(nn.Module):
             all_masks.append(mask)
             obs = next_obs
 
-        _, val_bootstrap_logit, _ = self.model.predict_act_value(obs)
+        _, val_bootstrap_logit, online_state = self.model.predict_act_value(
+            obs,
+            online_state,
+        )
         val_bootstrap = self.model.decode_value(val_bootstrap_logit)
 
         all_val_bootstraps[-1] = val_bootstrap.detach().clone()
 
         return {
+            "initial_state": tuple(
+                tuple(value.detach().clone() for value in recurrent_state)
+                for recurrent_state in online_initial_state
+            ),
             "obs": torch.stack(all_obs, dim=1),
             "actions": torch.stack(all_actions, dim=1),
             "rewards": torch.stack(all_rewards, dim=1),
@@ -381,7 +481,10 @@ class Agent(nn.Module):
         rewards = rollout["rewards"]
         truncated = rollout["truncated"]
         terminated = rollout["terminated"]
-        act_logits, val_logits, _ = self.model.predict_act_value(rollout["obs"])
+        act_logits, val_logits, _ = self.model.predict_act_value(
+            rollout["obs"],
+            rollout["initial_state"],
+        )
         act_logits = act_logits.float()
         val_logits = val_logits.float()
         vals = self.model.decode_value(val_logits)

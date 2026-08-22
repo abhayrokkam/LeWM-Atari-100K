@@ -17,6 +17,10 @@ img_size: 64
 embed_dim: 192
 history_size: 3
 
+agent_memory:
+  burn_in_length: 5
+  cached_fraction: 0.5
+
 # -----------------------------------------------------------------------------
 # Loss weighting
 # -----------------------------------------------------------------------------
@@ -32,6 +36,8 @@ loss_weights:
 imagination:
   max_horizon: 50
   history_size: ${history_size}
+  burn_in_length: ${agent_memory.burn_in_length}
+  cached_fraction: ${agent_memory.cached_fraction}
 
 # -----------------------------------------------------------------------------
 # Training schedule
@@ -44,7 +50,7 @@ trainer:
 
   optimizer:
     type: AdamW
-    lr: 1e-4
+    lr: 5e-5
     encoder_lr_fraction: 0.3
     weight_decay: 1e-3
 
@@ -81,14 +87,14 @@ agent_trainer:
 
   actor_optimizer:
     type: AdamW
-    lr: 2.4e-5
+    lr: 1.2e-5
     weight_decay: 0.0
     betas: [0.9, 0.999]
     eps: 1e-5
 
   critic_optimizer:
     type: AdamW
-    lr: 2.4e-5
+    lr: 1.2e-5
     weight_decay: 0.0
     betas: [0.9, 0.999]
     eps: 1e-5
@@ -116,7 +122,7 @@ checkpointing:
 # DataLoader
 # -----------------------------------------------------------------------------
 loader:
-  batch_size: 64
+  batch_size: 96
   num_workers: 0
   pin_memory: true
   persistent_workers: false
@@ -139,5 +145,5 @@ dataset:
   _target_: replay.replay.ReplaySequenceDataset
   batch_size: ${loader.batch_size}
   num_batches: ${wm_schedule.steps_per_epoch}
-  seq_len: 24
+  seq_len: 32
   allow_cross_episode: false

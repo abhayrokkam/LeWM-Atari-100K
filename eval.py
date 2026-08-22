@@ -12,7 +12,7 @@ import stable_pretraining
 from atari.preprocess import normalize_obs
 
 GAMES = [
-    "pong", "boxing", "breakout", "gopher",
+    "pong", "boxing", "gopher",
 ]
 
 @hydra.main(version_base=None, config_path='./config', config_name='config')
@@ -105,6 +105,7 @@ def run(cfg):
                 obs, _ = eval_env.reset(
                     seed=[int(cfg.seed + episode_idx) for episode_idx in episode_ids]
                 )
+                recurrent_state = agent.model.initial_state(num_envs)
 
                 while np.any(episode_ids >= 0):
                     obs_tensor = torch.from_numpy(obs).unsqueeze(1).to(cfg.device)
@@ -116,7 +117,12 @@ def run(cfg):
                         enabled=(cfg.trainer.precision == 'bf16-mixed'),
                     ):
                         emb = world_model.encode(obs_tensor).squeeze(1)
-                        action_logits, _, _ = agent.model.predict_act_value(emb)
+                        action_logits, _, recurrent_state = (
+                            agent.model.predict_act_value(
+                                emb,
+                                recurrent_state,
+                            )
+                        )
                         actions = torch.distributions.Categorical(
                             logits=(
                                 action_logits.float()
@@ -164,6 +170,13 @@ def run(cfg):
 
                     reset_mask = terminated | truncated | completed
                     if np.any(reset_mask):
+                        recurrent_state = agent.model.reset_state(
+                            recurrent_state,
+                            torch.as_tensor(
+                                reset_mask,
+                                device=agent.model.device,
+                            ),
+                        )
                         obs, _ = eval_env.reset(
                             seed=reset_seeds,
                             options={"reset_mask": reset_mask.astype(np.bool_)},

@@ -4,5 +4,6 @@ input_dim: ${embed_dim}
 hidden_dim: ${embed_dim}
 num_envs: 2560
 rollout_steps: 6
+burn_in_length: ${agent_memory.burn_in_length}
 num_actions: ???
 device: ${device}
