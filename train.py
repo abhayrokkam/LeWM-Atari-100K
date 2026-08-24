@@ -10,7 +10,12 @@ import numpy as np
 import torch
 
 import stable_pretraining
-from atari.preprocess import normalize_obs
+from atari.preprocess import (
+    RandomIntensity,
+    RandomShift,
+    normalize_obs,
+    normalize_scaled_obs,
+)
 from lewm.imagination import ImaginationEnv
 from utils import build_optimizer, try_wandb_init, log_wandb
 
@@ -105,6 +110,7 @@ def train_world_model(
         trainer_cfg,
         loss_weights,
         history_size,
+        augmentation,
         optimizer,
         device,
         refresh_dataset=True,
@@ -119,6 +125,7 @@ def train_world_model(
         trainer_cfg: Configuration for precision and gradient clipping.
         loss_weights: Weights applied to the world-model loss terms.
         history_size: Number of latent history steps used for prediction.
+        augmentation: Image augmentation applied to world-model training frames.
         optimizer: Optimizer for the world-model parameters.
         device: Device used for training batches and autocasting.
         refresh_dataset: Whether to refresh the dataset before training.
@@ -138,7 +145,16 @@ def train_world_model(
 
     for step in range(num_steps):
         batch = dataset.sample_batch(dataset.batch_size)
-        observations = normalize_obs(batch['obs'].to(device, non_blocking=True))
+        raw_observations = batch['obs'].to(device, non_blocking=True)
+        batch_size, sequence_length = raw_observations.shape[:2]
+        observations = raw_observations.float().mul_(1.0 / 255.0)
+        observations = augmentation(observations.flatten(0, 1))
+        observations = observations.reshape(
+            batch_size,
+            sequence_length,
+            *observations.shape[1:],
+        )
+        observations = normalize_scaled_obs(observations)
         actions = batch['action'].to(device, non_blocking=True).long()
         rewards = batch['reward'].to(device, non_blocking=True).float()
         dones = batch['done'].to(device, non_blocking=True).float()
@@ -150,14 +166,13 @@ def train_world_model(
             dtype=torch.bfloat16,
             enabled=(trainer_cfg.precision == 'bf16-mixed')
         ):
-            losses, embeddings = world_model.loss(
+            losses = world_model.loss(
                 observations,
                 actions,
                 rewards,
                 dones,
                 loss_weights,
                 history_size,
-                return_embeddings=True,
             )
             total_loss = losses['total_loss']
         
@@ -168,11 +183,28 @@ def train_world_model(
             torch.nn.utils.clip_grad_norm_(world_model.parameters(), clip_val)
 
         if step == num_steps - 1:
+            burn_in_encoder = copy.deepcopy(
+                world_model.encoder
+            ).requires_grad_(False)
+            burn_in_projector = copy.deepcopy(
+                world_model.projector
+            ).requires_grad_(False)
+            clean_observations = normalize_obs(raw_observations)
+            with torch.no_grad(), torch.autocast(
+                device_type=device,
+                dtype=torch.bfloat16,
+                enabled=(trainer_cfg.precision == 'bf16-mixed')
+            ):
+                embeddings = world_model.encode(
+                    clean_observations,
+                    encoder=burn_in_encoder,
+                    projector=burn_in_projector,
+                )
             burn_in_data = {
                 "embeddings": embeddings.detach().clone(),
                 "actions": actions.detach().clone(),
-                "encoder": copy.deepcopy(world_model.encoder).requires_grad_(False),
-                "projector": copy.deepcopy(world_model.projector).requires_grad_(False),
+                "encoder": burn_in_encoder,
+                "projector": burn_in_projector,
             }
 
         optimizer.step()
@@ -481,6 +513,11 @@ def run(cfg):
     world_model = hydra.utils.instantiate(cfg.model)
     world_model.to(cfg.device)
 
+    augmentation = torch.nn.Sequential(
+        RandomShift(cfg.trainer.augmentation.shift),
+        RandomIntensity(cfg.trainer.augmentation.scale),
+    )
+
     # Replay Writer
     replay_writer = hydra.utils.instantiate(cfg.replay)
 
@@ -580,6 +617,7 @@ def run(cfg):
         trainer_cfg=cfg.trainer,
         loss_weights=cfg.loss_weights,
         history_size=cfg.history_size,
+        augmentation=augmentation,
         optimizer=wm_optimizer,
         device=cfg.device,
     )
@@ -648,6 +686,7 @@ def run(cfg):
             trainer_cfg=cfg.trainer,
             loss_weights=cfg.loss_weights,
             history_size=cfg.history_size,
+            augmentation=augmentation,
             optimizer=wm_optimizer,
             device=cfg.device,
             refresh_dataset=refresh_dataset,

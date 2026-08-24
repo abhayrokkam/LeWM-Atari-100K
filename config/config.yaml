@@ -48,6 +48,10 @@ trainer:
   precision: bf16-mixed
   gradient_clip_val: 1.0
 
+  augmentation:
+    shift: 3
+    scale: 0.05
+
   optimizer:
     type: AdamW
     lr: 5e-5
