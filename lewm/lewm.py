@@ -270,14 +270,13 @@ class LeWM(nn.Module):
         emb = self.encode(observations)
         act_emb = self.encode_action(actions)
 
-        emb_detached = emb.detach()
-        act_emb_detached = act_emb.detach()
-
         pred_emb = self.predicted_sequence(emb[:, :-1, :], act_emb, history_size)
 
+        target_emb = emb[:, 1:, :].detach()
         pred_loss = (
-            emb[:, 1:, :] - pred_emb
+            target_emb - pred_emb
         ).pow(2).mean()
+
         sigreg_loss = self.sigreg(emb.transpose(0, 1))
 
         pred_rew = self.predict_reward(
