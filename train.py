@@ -173,6 +173,7 @@ def train_world_model(
                 dones,
                 loss_weights,
                 history_size,
+                random_switch_probability=trainer_cfg.random_switch_probability,
             )
             total_loss = losses['total_loss']
         

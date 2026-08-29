@@ -175,13 +175,21 @@ class LeWM(nn.Module):
         
         return nxt_emb, nxt_rew, nxt_don
     
-    def predicted_sequence(self, emb, act_emb, history_size: int = 3):
+    def predicted_sequence(
+        self,
+        emb,
+        act_emb,
+        history_size: int = 3,
+        random_switch_probability: float = 0.0,
+    ):
         """Predict latent states using bounded autoregressive histories.
 
         Args:
             emb: Sequence of latent state embeddings.
             act_emb: Sequence of aligned action embeddings.
             history_size: Maximum number of prior steps used for prediction.
+            random_switch_probability: Probability of using a predicted latent
+                instead of its encoded counterpart in the next history window.
 
         Returns:
             Predicted latent sequence.
@@ -197,7 +205,7 @@ class LeWM(nn.Module):
             nxt_emb = self.predict(ctx_emb, ctx_act)[:, -1:, :]
             pred_emb.append(nxt_emb)
 
-        if t >= history_size:
+        if t >= history_size and random_switch_probability == 0.0:
             num_windows = t - history_size + 1
             ctx_emb = torch.stack(
                 [
@@ -240,6 +248,29 @@ class LeWM(nn.Module):
             nxt_emb = torch.cat(window_emb, dim=1)
             pred_emb.append(nxt_emb)
 
+        elif t >= history_size:
+            ctx_emb = emb[:, :history_size, :]
+
+            for step in range(history_size, t + 1):
+                ctx_act = act_emb[:, step - history_size:step, :]
+                nxt_emb = self.predict(ctx_emb, ctx_act)[:, -1:, :]
+                pred_emb.append(nxt_emb)
+
+                if step < t:
+                    encoded_emb = emb[:, step:step + 1, :]
+                    if random_switch_probability == 1.0:
+                        conditioning_emb = nxt_emb
+                    else:
+                        use_prediction = torch.rand(
+                            b, 1, 1, device=emb.device
+                        ) < random_switch_probability
+                        conditioning_emb = torch.where(
+                            use_prediction, nxt_emb, encoded_emb
+                        )
+                    ctx_emb = torch.cat(
+                        [ctx_emb[:, 1:, :], conditioning_emb], dim=1
+                    )
+
         return torch.cat(pred_emb, dim=1)
 
     def loss(
@@ -250,6 +281,7 @@ class LeWM(nn.Module):
             dones,
             loss_weights,
             history_size = 3,
+            random_switch_probability = 0.0,
             return_embeddings = False,
     ):
         """Compute all world-model training losses.
@@ -261,6 +293,8 @@ class LeWM(nn.Module):
             dones: Termination tensor with batch and time dimensions (t).
             loss_weights: Mapping of loss names to scalar weights.
             history_size: Maximum latent history used for prediction.
+            random_switch_probability: Probability of conditioning future
+                predictions on predicted rather than encoded latents.
             return_embeddings: Whether to also return detached encoded observations.
 
         Returns:
@@ -270,7 +304,12 @@ class LeWM(nn.Module):
         emb = self.encode(observations)
         act_emb = self.encode_action(actions)
 
-        pred_emb = self.predicted_sequence(emb[:, :-1, :], act_emb, history_size)
+        pred_emb = self.predicted_sequence(
+            emb[:, :-1, :],
+            act_emb,
+            history_size,
+            random_switch_probability,
+        )
 
         target_emb = emb[:, 1:, :].detach()
         pred_loss = (

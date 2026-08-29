@@ -47,6 +47,7 @@ trainer:
   accelerator: gpu
   precision: bf16-mixed
   gradient_clip_val: 1.0
+  random_switch_probability: 0.5
 
   augmentation:
     shift: 3
